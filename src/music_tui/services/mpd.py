@@ -163,6 +163,9 @@ class MpdService:
     def load_cover(self, uri: str) -> None:
         self.send("__cover__", uri)
 
+    def load_folder(self, folder:str) -> None:
+        self.send("__folder__", folder)
+
     #----------内部------------
     def _connect(self, *, for_idle: bool) -> MPDClient:
          client = MPDClient()
@@ -214,6 +217,10 @@ class MpdService:
                 log.debug("读取封面失败 %s: %s", uri, exc)
 
             self._push(CoverEvent(uri, mime, data))
+        elif command == "__folder__":
+            folder = args[0]
+            client.clear()
+            client.add(folder)
         else:
             getattr(client, command)(*args)
 
