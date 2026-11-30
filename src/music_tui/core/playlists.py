@@ -5,6 +5,7 @@ from pathlib import Path
 
 from music_tui.config import IGNORED_PLAYLIST_NAMES
 
+
 @dataclass(frozen=True)
 class Playlist:
     name: str

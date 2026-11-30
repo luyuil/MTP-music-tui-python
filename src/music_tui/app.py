@@ -7,7 +7,9 @@ from textual.binding import BindingType
 from textual.containers import Horizontal, Vertical
 from textual.widgets import ContentSwitcher, Static
 
+from music_tui.config import MUSIC_DIR
 from music_tui.core.lyrics import load_lyrics
+from music_tui.core.playlists import Playlist, scan_playlists
 from music_tui.services.mpd import (
     ConnectionEvent,
     CoverEvent,
@@ -18,6 +20,7 @@ from music_tui.services.mpd import (
 )
 from music_tui.widgets.cover import CoverPane
 from music_tui.widgets.lyrics import LyricsPane
+from music_tui.widgets.playlists import PlaylistsPane
 from music_tui.widgets.queue import QueuePane
 from music_tui.widgets.statusbar import ProgressBar, StatusBar, fmt_time
 
@@ -68,6 +71,15 @@ class MusicTui(App):
             .lyric { color: $text-muted; }
             .lyric.current { color: $text; text-style: bold; }
 
+            #root { height: 1fr; }
+
+            #main-screen { width: 1fr; height: 1fr; }
+
+            #playlist-screen { width: 1fr; height: 1fr; }
+            #playlist-title { height: 1; padding: 0 2; color: $text-muted; }
+            #playlist-scroll { height: 1fr; }
+            #playlist-body { padding: 0 2; }
+
             #pages { height: 1fr; }
 
             #cover .pane-body { content-align: center middle; }
@@ -94,33 +106,39 @@ class MusicTui(App):
         self._cover_data: bytes | None = None
         self._lyrics_uri: str | None = None
         self._page_index = 0
+        self._mode: str = "playlist"
+        self._playlists: list[Playlist] = []
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="tabs"):
-            with Horizontal(id="tabbar"):
-                yield Static("song", id="tab-song-page", classes="tab")
-                yield Static("cover", id="tab-cover-page", classes="tab")
-                yield Static("visualization", id="tab-visualization-page", classes="tab")
-            yield Static("[dim]space 暂停 · ↑/↓ 选择 · enter 播放 · q 退出[/]", id="hint")
+        with ContentSwitcher(initial="playlist-screen", id="root"):
+            yield PlaylistsPane("playlists", id="playlist-screen")
+            with Vertical(id="main-screen"):
+                with Horizontal(id="tabs"):
+                    with Horizontal(id="tabbar"):
+                        yield Static("song", id="tab-song-page", classes="tab")
+                        yield Static("cover", id="tab-cover-page", classes="tab")
+                        yield Static("visualization", id="tab-visualization-page", classes="tab")
+                    yield Static("[dim]space 暂停 · ↑/↓ 选择 · enter 播放 · q 退出[/]", id="hint")
 
 
-        with Horizontal(id="body"):
-            yield QueuePane("queue", id="queue")
-            with Vertical(id="right"):
-                yield ContentSwitcher(
-                    LyricsPane("lyrics", id="song-page"),
-                    CoverPane("cover", id="cover-page"),
-                    Static("[dim]visualization page[/]", id="visualization-page"),
-                    initial = "song-page",
-                    id = "pages",
-                )
+                with Horizontal(id="body"):
+                    yield QueuePane("queue", id="queue")
+                    with Vertical(id="right"):
+                        yield ContentSwitcher(
+                            LyricsPane("lyrics", id="song-page"),
+                            CoverPane("cover", id="cover-page"),
+                            Static("[dim]visualization page[/]", id="visualization-page"),
+                            initial = "song-page",
+                            id = "pages",
+                        )
 
-        yield StatusBar()
+                yield StatusBar()
 
     def on_mount(self) -> None:
         self.svc = MpdService()
         self.svc.start()
-        self.set_focus(self.query_one("#queue"))
+        self._load_playlists()
+        self.set_focus(self.query_one(PlaylistsPane))
         self.set_interval(0.1, self._pump)
         self._update_tabs()
         
@@ -201,35 +219,65 @@ class MusicTui(App):
         lines = load_lyrics(uri)
         self.query_one(LyricsPane).set_lines(lines or [])
 
+    def _load_playlists(self) -> None:
+        self._playlists = scan_playlists(MUSIC_DIR)
+        names = [p.name for p in self._playlists]
+        self.query_one(PlaylistsPane).set_playlists(names)
+
+    def _enter_playlist(self) -> None:
+        if self._mode != "playlist" or self.svc is None: return
+        name = self.query_one(PlaylistsPane).current_name()
+        if name is None: return 
+        self.svc.load_folder(name)
+        self._mode = "main"
+        root = self.query_one("#root", ContentSwitcher)
+        root.current = "main-screen"
+        self.set_focus(self.query_one("#queue"))
+        self._update_tabs()
+
     #-----------按键动作-----------
     # 空格暂停
     def action_play_pause(self) -> None:
-        if self.svc is not None:
+        if self._mode == "playlist": return
+        if self._mode == "main" and self.svc is not None:
             self.svc.toggle()
 
     # 上下键选择
     def action_row_down(self) -> None:
-        self.query_one(QueuePane).move(1)
+        if self._mode == "playlist":
+            self.query_one(PlaylistsPane).move(1)
+        if self._mode == "main":
+            self.query_one(QueuePane).move(1)
            
     def action_row_up(self) -> None:
-        self.query_one(QueuePane).move(-1)
+        if self._mode == "playlist":
+            self.query_one(PlaylistsPane).move(-1)
+        if self._mode == "main":
+            self.query_one(QueuePane).move(-1)
 
     # Enter键播放
     def action_play_selected(self) -> None:
         if self.svc is None:
             return
 
-        pane = self.query_one(QueuePane)
-        pos = pane.current_position()
-        if pos is None:
-            return 
-        self.svc.play(pos)
+        if self._mode == "playlist":
+            self._enter_playlist()
+        elif self._mode == "main":
+            pane = self.query_one(QueuePane)
+            pos = pane.current_position()
+            if pos is None:
+                return 
+            self.svc.play(pos)
 
     # 左右键切换UI界面
     def action_page_prev(self) -> None:
-        self._switch_page(-1)
+        if self._mode == "playlist": return
+        if self._mode == "main":
+            self._switch_page(-1)
     def action_page_next(self) -> None:
-        self._switch_page(1)
+        if self._mode == "playlist": return
+        if self._mode == "main":
+            self._switch_page(1)
     def _switch_page(self, delta: int) -> None:
         count = len(self.PAGES)
         self._page_index = (self._page_index + delta) % count

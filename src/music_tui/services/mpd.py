@@ -221,6 +221,10 @@ class MpdService:
             folder = args[0]
             client.clear()
             client.add(folder)
+            try:
+                client.play(0)
+            except CommandError:
+                pass
         else:
             getattr(client, command)(*args)
 
