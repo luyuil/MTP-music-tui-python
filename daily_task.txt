@@ -1,645 +1,469 @@
-music-tui 歌单选择功能开发手册
+music-tui 队列滚动 + 单行列表 + 隐藏滚动条 · 开发任务书
 ================================================================
-目标：启动后先显示"歌单列表"（~/Music 下的文件夹），
-      上下键选择，Enter 进入歌单，载入该文件夹的歌曲，
-      然后进入现有的队列 / 歌词 / 封面界面。
+目标：
+  1. 歌单里几十首歌，队列要能跟着上下键自动滚动，
+     让选中行始终在可视区里；
+  2. 一首歌只占一行，长歌名用省略号截断，不再换行；
+  3. 选中高亮只作用在一行，不能再出现"连着几首都是反色"；
+  4. 隐藏 VerticalScroll 右侧那条深蓝灰色的竖向滚动条。
 
-背景变化：
-  ~/Music 已经从"平铺 4 首歌"改成"按歌单分文件夹"：
-    中文   21 首
-    日语   42 首
-    纯音乐 11 首
-    其他   23 首
-    lrc/   歌词目录（不是歌单）
-  共 97 首。
+重要：
+  第 4 条说的是滚动条（scrollbar），不是 StatusBar 底部的
+  ProgressBar。两者长得有点像，但不是一个东西：
+    - 滚动条：贴在列表右边缘，表示"列表滚到哪了"；
+    - ProgressBar：在状态栏底部，表示"这首歌播到哪了"。
+  这一版只隐藏滚动条，底部 ProgressBar 保持不动。
 
-这一版只做"启动选歌单 + 载入文件夹"，
-不重写队列、歌词、封面、翻页。
+背景：
+  歌单功能已经可用，进入一个歌单后队列可能有几十首
+  （中文 21、日语 42、纯音乐 11、其他 23）。
+  现在的 QueuePane 是"一个 Static 装所有行"，行数一多
+  就暴露了滚动、换行、markup 泄漏的问题。
 
 
 零、这一版做什么 / 不做什么
 ----------------------------------------------------------------
 做：
-  - 扫描 ~/Music 顶层的文件夹，排除 lrc/
-  - 新做一个歌单选择界面：文件夹图标 + 名字 + 上下键 + Enter
-  - Enter 后把该文件夹的歌曲载入 MPD 队列，切到主界面
-  - 把现有歌词文件迁移到 lrc/<歌单名>/ 下
+  - QueuePane 改成"一首歌一个 Static 行"
+  - 固定行高 1，长标题用 text-overflow: ellipsis
+  - 选中/播放高亮改成 CSS class，不再用 [reverse] 标记
+  - 选中变化时自动 scroll_to_widget 到当前行
+  - 用 CSS 把 queue / lyrics / playlist 的竖向滚动条隐藏
 
 不做：
-  - 从歌单界面按 Esc 返回（可选扩展）
-  - 歌单内搜索、歌单自定义顺序、显示歌曲数量
-  - 记住上次选中的歌单
-  - 从 MPD 读目录（这一版用文件系统）
+  - 删除 StatusBar 的 ProgressBar
+  - 鼠标点击选歌
+  - 队列搜索、跳转
+  - 滚动动画
+  - 横向滚动条
 
 
-一、先看清现状（改之前必须知道）
+一、先定位现在的三个问题
 ----------------------------------------------------------------
-1. 配置
-   src/music_tui/config/__init__.py 里已有：
-     MUSIC_DIR = Path.home() / "Music"
-     LRC_DIR   = MUSIC_DIR / "lrc"
+1. 不能滚动到选中行
+   现在 QueuePane.compose() 里是：
+     VerticalScroll()
+       └── Static(id="queue-body", markup=True)
+   所有歌曲拼成一个长字符串。
+   VerticalScroll 本身能滚，但代码只改了 selected，
+   没有把选中行滚进可视区，所以上下键走到后面的歌时
+   画面不动，看起来像"后面的歌没显示"。
 
-2. 主界面
-   MusicTui.compose() 现在是：
-     #tabs（song / cover / visualization）
-     #body（QueuePane#queue + Vertical#right）
-     StatusBar
+2. 长歌名换行 + 反色泄漏
+   现在 _redraw() 用：
+     [reverse] 歌名 [/] [dim]03:45[/]
+   一行一个字符串。歌名太长会自动换行，
+   换行后的物理行仍然带着 reverse；如果歌名里再出现
+   "[" 之类的字符，Rich markup 还可能把闭合标签吃掉，
+   于是反色会蔓延到后面几行。
 
-3. 启动
-   on_mount() 里：
-     svc = MpdService(); svc.start()
-     set_focus(#queue)
-     set_interval(0.1, _pump)
-     _update_tabs()
+3. 竖向滚动条
+   VerticalScroll 默认会在右边缘画一条 2 列宽的滚动条，
+   颜色是主题里的深蓝灰。队列有 42 首时它出现在队列
+   右边缘（屏幕中间）；歌词的滚动条出现在歌词区域的
+   边缘。它只表示列表位置，不表示播放进度。
 
-4. 队列
-   QueuePane 显示的是 MPD 的播放队列。
-   MPD 状态 / 队列变化由 _pump 消费：
-     QueueEvent -> QueuePane.set_songs(ev.songs)
-     StatusEvent -> _apply_status()
-
-5. MPD 服务
-   MpdService.send(command, *args) 把命令丢进命令线程。
-   _execute() 里已经有两个特殊命令：
-     __status__  -> 推 StatusEvent
-     __cover__   -> 推 CoverEvent
-   普通命令直接 getattr(client, command)(*args)。
-
-6. 歌词
-   lyrics_path(uri) 的规则是：
-     LRC_DIR / Path(uri).with_suffix(".lrc")
-   以前 uri 是 "Michita - Cry For Me.mp3"；
-   现在 uri 会变成 "日语/Michita - Cry For Me.mp3"。
-   所以歌词必须放到：
-     ~/Music/lrc/日语/Michita - Cry For Me.lrc
-   否则进入歌单后所有歌词都会显示"暂无歌词"。
-
-7. 翻页
-   PAGES / _switch_page() 操作的是 #pages 和 #body，
-   包一层主界面容器后这些 query_one 仍然有效，不用改。
+   隐藏它的 CSS 是：
+     scrollbar-size-vertical: 0;
+   不是删 ProgressBar。
 
 
-二、关键设计决定（先定下来，再写代码）
+二、设计决定（先定下来）
 ----------------------------------------------------------------
-1. 歌单列表从文件系统读，不从 MPD 读
-   理由：
-     - 启动时 MPD 可能还没连上；
-     - 可以方便地排除 lrc/ 和隐藏目录；
-     - 排序可控。
-   MPD 只负责"把选中的文件夹加进队列"。
+1. 一首歌一个 Static
+   VerticalScroll#queue-scroll
+     ├── Static(classes="queue-row")   # 第 1 首
+     ├── Static(classes="queue-row")   # 第 2 首
+     └── ...
+   每行的字体/背景/换行互不影响，高亮不会串行。
 
-2. 顶层用 ContentSwitcher 切"歌单页 / 主界面"
-   不 push_screen，不开第二个 Screen。
-   结构：
-     Screen
-       └── ContentSwitcher#root
-             ├── PlaylistPane#playlist-screen
-             └── Vertical#main-screen
-                   ├── #tabs
-                   ├── #body
-                   └── StatusBar
-   好处：只有一个 App，状态简单；主界面控件照常挂载。
+2. 行高固定 1
+   .queue-row { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+   Textual 8.2.8 已支持这两个属性，长标题会显示省略号，
+   不会再占第二行。
 
-3. 载入文件夹用一条特殊命令 __folder__
-   不要在 UI 里连续 send("clear")、send("add")、send("play")。
-   一条命令在命令线程里一次做完，顺序绝对可靠，
-   也不会在三条命令之间插入别的命令。
+3. 高亮用 CSS class，不用 [reverse]
+   选中：class "selected"
+   播放中：class "playing"
+   两者可同时存在。
+   每行只 set_class，不碰 Rich markup，歌名里有 "[" 也不会出事。
 
-4. 用一个 _mode 标志分流按键
-   self._mode = "playlist" 或 "main"
-   上下 / Enter / 空格 / 左右都先看 _mode。
+4. 选中变化时滚动
+   watch_selected() 里调一次 scroll_to_widget(rows[selected])。
+   行高固定 1，也可以直接用 scroll_to(y=selected)。
 
-5. 歌单顺序
-   用 sorted(..., key=lambda p: p.name)。
-   注意：这是 Unicode 顺序，你的四个文件夹实际会排成：
-     中文、其他、日语、纯音乐
-   如果以后想固定成"中文、日语、纯音乐、其他"，
-   在 config 里加一个 PLAYLIST_ORDER 列表，按列表下标排序。
-
-6. 文件夹图标
-   在 config 里加 PLAYLIST_ICON = "📁"。
-   如果终端里显示成方块或宽度不对，换成 "▸" 或 "🗀"。
-
-7. 空文件夹
-   允许它出现在列表里。
-   进入后 MPD 队列为空，界面显示"队列为空"，不能崩。
-
-8. 进入歌单后默认播放第一首
-   用 client.play(0)。
-   如果只想载入不播放，把这一步去掉即可。
+5. 滚动条用 CSS 隐藏，不删滚动能力
+   #queue-scroll,
+   #lyrics-scroll,
+   #playlist-scroll {
+       scrollbar-size-vertical: 0;
+   }
+   - 滚动条宽度变成 0，视觉上消失；
+   - max_scroll_y 仍然有效，上下键/scroll_to_widget 照常工作；
+   - 不是 display: none，不会影响布局计算。
 
 
 三、文件划分
 ----------------------------------------------------------------
-新建：
-  src/music_tui/core/playlists.py     扫描歌单（纯逻辑，可单测）
-  src/music_tui/widgets/playlists.py  PlaylistPane（只负责显示和选择）
-  scripts/test_playlists.py           扫描逻辑单测
-
 修改：
-  src/music_tui/config/__init__.py    加 PLAYLIST_ICON / 忽略目录
-  src/music_tui/services/mpd.py       加 load_folder + __folder__ 分支
-  src/music_tui/app.py                顶层切换、_mode、按键分流
+  src/music_tui/widgets/queue.py     QueuePane 重构
+  src/music_tui/app.py 的 CSS        加 queue-row / 隐藏滚动条
 
-已有的文件（queue.py / lyrics.py / cover.py / statusbar.py / pane.py）
-不要动。
+不需要动：
+  widgets/statusbar.py（ProgressBar 保留）
+  core/playlists.py、widgets/playlists.py、services/mpd.py、
+  core/lyrics.py、widgets/lyrics.py、widgets/cover.py
 
 
-四、卡 1：扫描歌单 core/playlists.py
+四、卡 1：QueuePane 改成逐行控件
 ----------------------------------------------------------------
-【1.1】先在 config 里加两个常量
+【1.1】字段
 
-  PLAYLIST_ICON = "📁"
-  
-
-  说明：
-    - lrc 就在 MUSIC_DIR 里，不排除的话会出现在歌单列表里；
-    - 以后如果还有 "封面" 之类的目录，也加进这个集合。
-
-【1.2】Playlist 数据类
-
-  @dataclass(frozen=True)
-  class Playlist:
-      name: str
-      path: Path
+  self._songs: list[Song]
+  self._rows: list[Static]          # 和 _songs 一一对应
+  self.playing: int | None          # 保留
+  selected = reactive(0)            # 保留
 
   说明：
-    - name 是文件夹名，也是显示名；
-    - path 是绝对路径，现在 UI 用不到，但测试和以后
-      "统计歌曲数 / 读取封面" 会用；
-    - frozen=True，和 Song / LyricLine 保持一致。
+    _rows 和 _songs 必须同长度；重建队列时两者一起重置。
 
-【1.3】扫描函数
+【1.2】compose
 
-  签名：
-    def scan_playlists(music_dir: Path) -> list[Playlist]:
+  只产出一个滚动容器，记得加 id：
+    VerticalScroll(id="queue-scroll")
 
-  参数：音乐根目录（传 MUSIC_DIR）
-  返回：按名字排序的 Playlist 列表；没有歌单时返回 []
+  不要在 compose 里创建歌曲行，行由 set_songs 动态挂载。
+  Pane 的默认 compose 会被覆盖，不用调 super().compose()。
+
+【1.3】on_mount
+
+  启动时队列还是空的，调用一次 set_songs([])，
+  让界面显示"队列为空"。
+
+【1.4】set_songs(songs: list[Song]) -> None
 
   步骤：
-    1. if not music_dir.is_dir(): return []
-    2. 用 music_dir.iterdir() 拿到所有直接子项；
-       捕获 OSError（权限问题等），出错返回 []
-    3. 逐个过滤：
-         - 不是目录（p.is_dir() 为 False）-> 跳过
-         - p.name 在 IGNORED_PLAYLIST_NAMES 里 -> 跳过
-         - p.name 以 "." 开头 -> 跳过（隐藏目录）
-         - 其余生成 Playlist(p.name, p)
-    4. 按 p.name 排序
-    5. return
+    1. scroll = self.query_one("#queue-scroll", VerticalScroll)
+    2. scroll.remove_children()
+    3. self._songs = songs
+    4. self._rows = []
+    5. if not songs:
+         在 scroll 里挂一个 Static("队列为空", classes="queue-empty")
+         self.selected = 0
+         return
+    6. 为每首歌创建一个 Static：
+         - 文本用 Rich Text 拼：歌名 + 两个空格 + fmt_time(duration)
+         - 时长部分用 "dim" 样式
+         - classes="queue-row"
+         - markup=False（用 Text 时也不该让 markup 生效）
+    7. scroll.mount_all(rows)
+    8. self._rows = rows
+    9. self.selected = 0
+   10. _apply_styles()
+   11. scroll.scroll_to(y=0, animate=False)
 
-  可用函数 / 方法：
-    Path.is_dir()
-    Path.iterdir()
-    Path.name
-    sorted(..., key=lambda p: p.name)
-    list.append()
+  可用 API：
+    Container.mount(widget) / mount_all(list)
+    Widget.remove_children()
+    Static(renderable, *, markup=False)
+    ScrollView.scroll_to(y=..., animate=False)
 
-【1.4】边界
+  注意：
+    - mount / mount_all / remove_children 返回 awaitable，
+      但可以直接调用，不用 await；
+    - 不要在这里 sleep 或等 MPD。
 
-  - MUSIC_DIR 不存在：返回 []；
-  - 没有子目录：返回 []；
-  - 目录没有读权限：捕获 OSError，返回 []（不要让它崩 App）；
-  - 只有 lrc/：返回 []；
-  - 子目录里没有音频：仍然返回（是否过滤是以后的事）；
-  - 只看顶层，不递归（歌单里的子目录由 MPD 的 add 递归处理）。
-
-【1.5】单测（和代码一起写）
-
-  新建 scripts/test_playlists.py：
-    from music_tui.core.playlists import Playlist, scan_playlists
-
-  测试点：
-    1) tmp_path 下建 中文/、日语/、lrc/、.hidden/、一个普通文件；
-       断言只返回 中文、日语，且顺序正确；
-    2) 空目录 -> []；
-    3) 不存在的目录 -> []；
-    4) 返回的 Playlist.name 和 .path 对得上。
-
-  运行：
-    .venv/bin/pytest scripts/test_playlists.py -v
-
-
-五、卡 2：MPD 载入文件夹 services/mpd.py
-----------------------------------------------------------------
-【2.1】MpdService 新方法
+【1.5】_apply_styles
 
   签名：
-    def load_folder(self, folder: str) -> None:
+    def _apply_styles(self) -> None:
 
-  职责：把"载入一个歌单"这件事丢给命令线程。
-  实现只需要：
-    self.send("__folder__", folder)
+  步骤：
+    for i, row in enumerate(self._rows):
+        row.set_class(i == self.selected, "selected")
+        row.set_class(i == self.playing, "playing")
 
   说明：
-    - folder 是相对路径，例如 "中文"、"日语"；
-    - 不要在这里拼 MUSIC_DIR，MPD 的 add 用的是相对 music_directory 的路径。
+    - 每次只改 class，不重建控件；
+    - 所有行都显式 set_class(False/True)，不要只处理旧行和新行，
+      否则换队列时可能残留；
+    - selected 越界时不会匹配任何行，安全。
 
-【2.2】_execute 里加分支
+【1.6】watch_selected
 
-  在 __cover__ 分支后面加一个：
-    elif command == "__folder__":
-        folder = args[0]
-        client.clear()
-        client.add(folder)
-        尝试 client.play(0)，捕获 CommandError
+  选中变化时做两件事：
+    1. _apply_styles()
+    2. _scroll_to_selected()
 
-  为什么用一条特殊命令：
-    - clear() 会停播并清空队列；
-    - add(folder) 会递归加入该目录下所有歌曲；
-    - play(0) 播放第一首；
-    - 三件事在同一个命令线程里一次完成，不会被别的命令插队。
+  签名保持不变：def watch_selected(self) -> None:
 
-  为什么 play(0) 要 try/except：
-    空文件夹 add 之后队列仍是空的，play(0) 会抛 CommandError。
-    这不是错误，UI 继续显示"队列为空"即可。
+【1.7】_scroll_to_selected
 
-【2.3】验证（先不用 UI）
+  签名：
+    def _scroll_to_selected(self) -> None:
 
-  手动确认 MPD 能识别这些文件夹：
-    mpc ls
-    mpc clear
-    mpc add 中文
-    mpc playlist | head
-    mpc play 0
+  步骤：
+    1. if not (0 <= self.selected < len(self._rows)): return
+    2. scroll = self.query_one("#queue-scroll", VerticalScroll)
+    3. scroll.scroll_to_widget(self._rows[self.selected], animate=False)
 
-  如果 mpc add 中文 没有反应：
-    - 确认 MPD 的 music_directory 是 /home/lwq/Music；
-    - 跑一次 mpc update；
-    - 看 mpc ls 里有没有 "中文"。
+  说明：
+    - 行高固定 1，scroll_to_widget 会把该行滚进可视区；
+    - 不要在 set_songs 刚 mount 完立刻依赖它，
+      set_songs 里显式 scroll_to(y=0) 更稳；
+    - 如果发现第一次按键滚动没生效，可以在
+      watch_selected 里改用 scroll_to(y=self.selected)，
+      行高 1 时这个公式是可靠的。
+
+【1.8】set_playing
+
+  签名：
+    def set_playing(self, pos: int | None) -> None:
+
+  步骤：
+    1. if pos == self.playing: return
+    2. self.playing = pos
+    3. _apply_styles()
+
+  不要在这里重建行，也不要滚动。
+
+【1.9】move / current_position / uri_at
+
+  这三个保持不变：
+    move(delta)：取模循环，选中变化后由 watch_selected 负责滚动；
+    current_position()：返回 selected 或 None；
+    uri_at(pos)：越界返回 None。
+
+【1.10】CSS：行样式
+
+  在 app.py 的 CSS 里加：
+
+    #queue-scroll {
+        height: 1fr;
+    }
+
+    .queue-row {
+        height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .queue-row.selected {
+        background: $accent;
+        color: $text;
+    }
+
+    .queue-row.playing {
+        color: $warning;
+    }
+
+    .queue-row.selected.playing {
+        background: $accent;
+        color: $text;
+    }
+
+    .queue-empty {
+        height: 1;
+        color: $text-muted;
+    }
+
+  说明：
+    - 如果觉得 $accent 太蓝，换成 $boost 或 $surface-lighten-2；
+    - text-wrap / text-overflow 是 Textual 8.2.8 支持的；
+    - 行高必须显式 1，否则 Static 默认按内容高度走。
+
+【1.11】边界
+
+  - 空队列：只挂占位，_rows 为空，move 不动作；
+  - 一首歌：上下键原地不动；
+  - 歌名里有 "["：不用 escape，因为不再走 markup；
+  - 队列从 42 首切到 21 首：set_songs 重建，selected 归 0；
+  - playing 是 None：没有行加 playing；
+  - playing 超出新队列长度：不会匹配任何行，安全；
+  - 切换歌单时 QueueEvent 会触发 set_songs，重新挂载。
+
+
+五、卡 2：隐藏竖向滚动条
+----------------------------------------------------------------
+【2.1】先确认要隐藏哪个
+
+  1. QueuePane 的滚动容器：
+       #queue-scroll
+     compose 里要写成 VerticalScroll(id="queue-scroll")。
+  2. LyricsPane 的滚动容器：
+       #lyrics-scroll
+  3. 歌单选择页的滚动容器：
+       #playlist-scroll
+
+  如果你只想隐藏队列和歌词，可以不加 #playlist-scroll；
+  但三个一起加更统一，避免歌单多了以后又冒出一条。
+
+【2.2】CSS
+
+  在 app.py 的 CSS 里加：
+
+    #queue-scroll,
+    #lyrics-scroll,
+    #playlist-scroll {
+        scrollbar-size-vertical: 0;
+    }
+
+  说明：
+    - 这是"把滚动条宽度设为 0"，不是 display: none；
+    - 滚动能力还在，max_scroll_y 不变；
+    - show_vertical_scrollbar 可能仍返回 True，但宽度 0，
+      屏上不会画出来；
+    - 不要用 scrollbar-color 去改成背景色，那样只是"隐形"，
+      仍然占 2 列宽度。
+
+【2.3】验证
+
+  .venv/bin/python -c "
+  from music_tui.app import MusicTui
+  ...
+  "
+  或在 run_test 里：
+
+    v = app.query_one("#queue-scroll", VerticalScroll)
+    assert v.scrollbar_size_vertical == 0
+    v.scroll_to(y=20, animate=False)
+    assert v.scroll_offset.y == 20
+
+  第二行确认"隐藏了滚动条但还能滚"。
 
 【2.4】边界
 
-  - 文件夹名带空格/中文：直接传字符串，MPD 支持 UTF-8；
-  - 文件夹里有子目录：add 会递归加入，不需要逐个 add；
-  - MPD 没连上：命令线程会重连，UI 先切到主界面，
-    等连上后队列再填充；
-  - 空文件夹：队列为空，不崩。
+  - 队列 42 首：bar_size = 0，列表仍然能滚到第 42 首；
+  - 歌词 48 行：同上；
+  - 歌单只有 4 个：本来没有滚动条，加了也不影响；
+  - 以后加横向滚动：用 scrollbar-size-horizontal 单独控制，
+    这一版不用管。
+
+【2.5】不要动 ProgressBar
+
+  StatusBar 底部的 ProgressBar 是另一回事：
+    - 它是水平进度条，表示当前歌曲播放位置；
+    - 这一版保留它。
+  如果以后也觉得它不好看，再单独做一次"删除 ProgressBar"，
+  不要和滚动条混在一起改。
 
 
-六、卡 3：歌单控件 widgets/playlists.py
+六、卡 3：为什么"连着几首反色"会消失
 ----------------------------------------------------------------
-【3.1】结构
+旧实现的问题链：
 
-  PlaylistPane(Pane)
-    ├── Static("选择歌单", id="playlist-title")
-    └── VerticalScroll#playlist-scroll
-          └── Static(id="playlist-body")
+  1. 所有行拼成一个字符串，交给一个 Static；
+  2. Static 会自动换行，行；长歌名占两
+  3. [reverse] 是 Rich 的样式标记，不是"行背景"；
+  4. 歌名里出现 "[" 时，markup 解析可能把后面的
+     [/] 当成别的标签，样式就泄漏到后面的行。
 
-  Pane 已经有 can_focus，焦点可以直接放在 PlaylistPane 上。
-  边框已经在 app 的 CSS 里去掉了，这里不用再管边框。
+新实现：
 
-【3.2】字段
+  - 每行一个 Static，样式作用在控件上；
+  - 行高固定 1 + ellipsis，不会换行；
+  - markup=False / 使用 Rich Text，歌名里的 "[" 只是普通字符；
+  - selected / playing 是 CSS class，每行独立。
 
-  selected = reactive(0)          # 和 QueuePane 一样
-  self._names: list[str] = []     # 当前显示的文件夹名
-
-【3.3】要写的方法
-
-  1) compose(self) -> ComposeResult
-     产出上面那三个控件。
-     注意：Pane 的默认 compose 是产出一个 body Static，
-     这里重写它，所以不要再调 super().compose()。
-
-  2) set_playlists(self, names: list[str]) -> None
-     - self._names = names
-     - self.selected = 0
-     - 调一次 _redraw()
-
-  3) move(self, delta: int) -> None
-     - 没有歌单就直接 return
-     - selected = (selected + delta) % len(names)
-     - reactive 变化会自动触发 watch_selected -> _redraw
-
-  4) current_name(self) -> str | None
-     - 空列表返回 None
-     - 否则返回 self._names[self.selected]
-
-  5) watch_selected(self) -> None
-     - 调 _redraw()
-
-  6) _redraw(self) -> None
-     - query_one("#playlist-body", Static)
-     - 空列表：显示"没有找到歌单"
-     - 非空：逐行生成
-         选中：  [reverse]📁 名字[/]
-         非选中：  📁 名字
-     - 用 config 里的 PLAYLIST_ICON，不要写死
-     - 名字用 rich.markup.escape(name)，防止文件夹名里的
-       "[" 被当成 Rich 标记（之前歌词里踩过这个坑）
-
-【3.4】可用 API
-
-  self.query_one("#playlist-body", Static)
-  body.update("\n".join(lines))
-  reactive / watch_selected
-  from rich.markup import escape
-
-  参考实现：widgets/queue.py 的 set_songs / move / _redraw，
-  把"歌曲"换成"文件夹名"，把图标换成 PLAYLIST_ICON。
-
-【3.5】边界
-
-  - names 为空：显示占位，move 不动作，current_name 返回 None；
-  - 只有一个歌单：上下键原地不动；
-  - 名字里有 "["：escape；
-  - 文件夹很多：VerticalScroll 负责滚动，不额外处理；
-  - 📁 在终端里占 2 列：Textual 会按 wcwidth 处理，
-    如果某些字体显示成方块，把 PLAYLIST_ICON 换成 "▸"。
-
-【3.6】可选：样式
-
-  #playlist-title { height: 1; padding: 1 2 0 2; color: $text-muted; }
-  #playlist-scroll { height: 1fr; }
-  #playlist-body { padding: 0 2; }
+所以要做的是"换结构"，不是继续在字符串里调 [reverse]。
 
 
-七、卡 4：app.py 接线
+七、卡 4：测试
 ----------------------------------------------------------------
-【4.1】新字段
+【4.1】QueuePane 无头测试
 
-  在 __init__ 里加：
-    self._mode: str = "playlist"        # "playlist" | "main"
-    self._playlists: list[Playlist] = []
+  用 run_test 挂一个只含 QueuePane 的小 App：
+    - set_songs 60 首，断言 len(_rows) == 60；
+    - 每行 size.height == 1；
+    - 长歌名的 content_size.height == 1；
+    - move(59)，selected == 59；
+    - 只有第 59 行有 selected class；
+    - 第 59 行的 region 在 scroll 视口内；
+    - set_playing(30)，第 30 行有 playing class；
+    - set_songs([])，显示"队列为空"，_rows == []。
 
-  _playlists 保存扫描结果，后面"返回歌单 / 显示数量"会用。
+【4.2】滚动条测试
 
-【4.2】compose 重构
+    - queue/lyrics/playlist 的 scrollbar_size_vertical == 0；
+    - scroll_to(y=20) 后 scroll_offset.y == 20；
+    - 截图/肉眼确认右边缘没有竖条。
 
-  现在的结构：
-    #tabs
-    #body
-    StatusBar
+【4.3】整机 smoke
 
-  改成：
-    ContentSwitcher(initial="playlist-screen", id="root")
-      ├── PlaylistPane("playlists", id="playlist-screen")
-      └── Vertical(id="main-screen")
-            ├── #tabs
-            ├── #body
-            └── StatusBar
+  - 用 fake svc 启动，QueueEvent 塞 42 首歌；
+  - 连续 action_row_down，检查 selected 和 scroll_offset 变化；
+  - 切到 song/cover 页，确认队列/歌词边缘没有竖条；
+  - 歌单选择、Enter 进入、歌词显示不受影响；
+  - 状态栏底部 ProgressBar 仍然存在（这一版不删它）。
 
-  注意：
-    - 原来的 tabs/body/StatusBar 原样搬进 #main-screen，
-      里面的 query_one("#body")、query_one("#pages") 都不用改；
-    - #root 和 #main-screen 都要 height: 1fr；
-    - #playlist-screen 要 width/height: 1fr。
+【4.4】静态检查
 
-  CSS 最少加：
-    #root { height: 1fr; }
-    #main-screen { width: 1fr; height: 1fr; }
-    #playlist-screen { width: 1fr; height: 1fr; }
-
-【4.3】on_mount 改三行
-
-  现在：
-    self.svc = MpdService(); self.svc.start()
-    self.set_focus(self.query_one("#queue"))
-    self.set_interval(0.1, self._pump)
-    self._update_tabs()
-
-  改成：
-    1. 还是先启动 svc
-    2. 调 self._load_playlists()
-    3. set_focus 改为 PlaylistPane
-    4. 保留 set_interval 和 _update_tabs
-
-  说明：
-    - MPD 服务照常启动，_pump 照常跑；
-    - 主界面虽然隐藏，控件已经挂载，不需要延迟创建。
-
-【4.4】_load_playlists
-
-  签名：
-    def _load_playlists(self) -> None:
-
-  步骤：
-    1. self._playlists = scan_playlists(MUSIC_DIR)
-    2. names = [p.name for p in self._playlists]
-    3. self.query_one(PlaylistPane).set_playlists(names)
-
-  需要的 import：
-    from music_tui.config import MUSIC_DIR
-    from music_tui.core.playlists import Playlist, scan_playlists
-    from music_tui.widgets.playlists import PlaylistPane
-
-【4.5】_enter_playlist
-
-  签名：
-    def _enter_playlist(self) -> None:
-
-  步骤：
-    1. if self._mode != "playlist" or self.svc is None: return
-    2. name = self.query_one(PlaylistPane).current_name()
-    3. if name is None: return
-    4. self.svc.load_folder(name)
-    5. self._mode = "main"
-    6. root = self.query_one("#root", ContentSwitcher)
-       root.current = "main-screen"
-    7. self.set_focus(self.query_one("#queue"))
-    8. self._update_tabs()
-
-  说明：
-    - 先切界面再等队列事件也行；队列事件到了 QueuePane 会自己刷新；
-    - 不要在这里阻塞等待 MPD，命令是异步的。
-
-【4.6】按键分流
-
-  现在四个 action 都直接操作队列，加上 _mode 判断：
-
-  action_row_down / action_row_up
-    _mode == "playlist" -> PlaylistPane.move(±1)
-    _mode == "main"     -> QueuePane.move(±1)
-
-  action_play_selected
-    _mode == "playlist" -> self._enter_playlist()
-    _mode == "main"     -> 原来的 QueuePane 播放逻辑
-
-  action_play_pause
-    _mode == "playlist" -> 直接 return
-    _mode == "main"     -> svc.toggle()
-
-  action_page_prev / action_page_next
-    _mode == "playlist" -> 直接 return
-    _mode == "main"     -> 原来的 _switch_page
-
-  q 不用改，任何时候都能退出。
-
-【4.7】_pump 要不要改
-
-  可以完全不动。
-  歌单界面显示时，_pump 仍会更新隐藏的队列/歌词/封面，
-  不会报错，只是多做一点事。
-
-  如果想让歌单界面更省：
-    if self._mode == "main" and self._last is not None:
-        再做 progress / set_position
-
-  第一版建议不改，减少变量。
-
-【4.8】CSS 提醒
-
-  主界面原来没有边框，歌单页也不加边框。
-  歌单页只是"标题 + 列表"，保持和现在风格一致。
-
-  如果 #playlist-screen 的尺寸不对，优先检查：
-    - #root 有没有 height: 1fr；
-    - #main-screen / #playlist-screen 有没有 height: 1fr。
+  .venv/bin/ruff check src/ scripts/
+  .venv/bin/mypy src/music_tui
 
 
-八、卡 5：测试
+八、验收清单
 ----------------------------------------------------------------
-【5.1】扫描逻辑（必须）
-
-  新建 scripts/test_playlists.py，覆盖：
-    - 正常排序
-    - 排除 lrc
-    - 排除 . 开头的目录
-    - 普通文件不算歌单
-    - 空目录
-    - 不存在的目录
-
-  命令：
-    .venv/bin/pytest scripts/test_playlists.py -v
-
-【5.2】可选：歌单控件
-
-  用 run_test 挂一个只含 PlaylistPane 的小 App：
-    - set_playlists(["中文","日语","其他"])
-    - move(1) 后 current_name == "日语"
-    - move(-1) 回到 "中文"
-    - move(1) 从最后绕回第一个
-    - 空列表 current_name is None
-  这个测试不需要 MPD。
-
-【5.3】可选：整机 smoke
-
-  用 fake svc 启动 MusicTui，断言：
-    - 启动时 #root.current == "playlist-screen"
-    - PlaylistPane 里有名字
-    - 调用 _enter_playlist 后 #root.current == "main-screen"
-    - 不需要真的连 MPD
+  [ ] 队列里一首歌只占一行
+  [ ] 长歌名显示省略号，不换行
+  [ ] 上下键移动到屏幕外的歌时，列表自动滚动
+  [ ] 任何时候只有一行有 selected 背景
+  [ ] 播放中的行有独立颜色，不会和选中行混在一起
+  [ ] 队列、歌词、歌单页右边缘都没有深蓝竖条
+  [ ] 隐藏滚动条后，上下键仍能滚到最后一首
+  [ ] 底部 StatusBar 的 ProgressBar 还在（这一版不删）
+  [ ] 歌单选择 / Enter / 歌词 / 封面都正常
+  [ ] ruff / mypy / 手写测试通过
 
 
-九、重要：迁移现有歌词目录
+九、卡住时怎么排查
 ----------------------------------------------------------------
-现在歌词是平铺的：
-  ~/Music/lrc/Michita - Cry For Me (feat. Ami).lrc
-  ~/Music/lrc/王忻辰&苏星婕-去年花开.lrc
-  ~/Music/lrc/Ba+-+Duvet.lrc
-  ~/Music/lrc/松下優也 - Mr.“Broken Heart” (Instrumental).lrc
+1. 右边缘还有竖条
+   - 选择器写错了：确认是 #queue-scroll / #lyrics-scroll /
+     #playlist-scroll；
+   - QueuePane 的 compose 里有没有加 id="queue-scroll"；
+   - 用 query_one 检查 scrollbar_size_vertical 是不是 0。
 
-歌曲现在在子目录里，lyrics_path(uri) 会把歌单名算进去，
-所以歌词也要跟着进子目录：
+2. 隐藏后滚不动了
+   - scrollbar-size-vertical: 0 只改宽度，不该影响滚动；
+   - 检查 max_scroll_y 是否大于 0；
+   - 检查 scroll_to_widget 是不是在布局前调用。
 
-  ~/Music/lrc/日语/Michita - Cry For Me (feat. Ami).lrc
-  ~/Music/lrc/中文/王忻辰&苏星婕-去年花开.lrc
-  ~/Music/lrc/其他/Ba+-+Duvet.lrc
-  ~/Music/lrc/纯音乐/松下優也 - Mr.“Broken Heart” (Instrumental).lrc
+3. 所有行还是两行高
+   - .queue-row 的 CSS 有没有生效；
+   - 检查是不是还在用老的 #queue-body 单 Static 方案。
 
-迁移命令（先确认目标目录不存在同名文件）：
+4. 还是多行反色
+   - 是否残留 [reverse] markup；
+   - 是否还在用一个 Static 拼所有行；
+   - _apply_styles 有没有清除所有行的旧 class。
 
-  mkdir -p ~/Music/lrc/中文 ~/Music/lrc/日语 ~/Music/lrc/纯音乐 ~/Music/lrc/其他
-  mv ~/Music/lrc/Michita*.lrc   ~/Music/lrc/日语/
-  mv ~/Music/lrc/王忻辰*.lrc    ~/Music/lrc/中文/
-  mv ~/Music/lrc/Ba+-+Duvet.lrc ~/Music/lrc/其他/
-  mv ~/Music/lrc/松下*.lrc      ~/Music/lrc/纯音乐/
+5. 状态栏底部还有一条进度条
+   - 那是 ProgressBar，不是滚动条；
+   - 这一版保留，属于预期行为。
 
-验证：
-
-  .venv/bin/python -c "
-  from music_tui.core.lyrics import lyrics_path
-  print(lyrics_path('日语/Michita - Cry For Me (feat. Ami).mp3'))
-  "
-
-  输出应该是 ~/Music/lrc/日语/...lrc。
-
-注意：
-  - lrc/ 本身必须被 scan_playlists 排除，否则它会变成一个歌单；
-  - 日语/松下優也 - Mr. Broken Heart.mp3 和
-    纯音乐/松下優也 - Mr.“Broken Heart” (Instrumental).mp3
-    是两个文件，占位歌词只对应纯音乐那个，不要放错；
-  - 其他/ 里同时有 Ba+-+Duvet.flac 和 Bôa - Duvet.mp3，
-    现有 LRC 只对应 Ba+-+Duvet.flac。
+6. 歌名里的 "[" 显示异常
+   - Static 是否 markup=False；
+   - 是否用了 Rich Text 而不是字符串拼接。
 
 
-十、验收清单
+十、可选扩展（以后再做）
 ----------------------------------------------------------------
-  [ ] 启动显示歌单列表，不是直接进主界面
-  [ ] 列表里有 📁 图标，顺序稳定
-  [ ] lrc 不出现在歌单里
-  [ ] 上下键循环选择，选中行反色
-  [ ] Enter 后进入主界面
-  [ ] 队列里只有该文件夹的歌曲
-  [ ] 第一首开始播放（或队列已载入，取决于 play(0)）
-  [ ] 歌词能显示（迁移后的那几首）
-  [ ] 封面、左右切页正常
-  [ ] 空格暂停、上下选歌、Enter 播放正常
-  [ ] 空文件夹进入后不崩，显示"队列为空"
-  [ ] q 能退出
-  [ ] pytest 全绿
-  [ ] ruff check src/ scripts/ 无新增错误
+  - 删除 StatusBar 的 ProgressBar（如果也不想要）
+  - 鼠标点击某行播放
+  - 播放中的行前面加 ▶ 图标
+  - 队列顶部显示"共 N 首"
+  - 搜索 / 跳转
+  - 行尾单独右对齐时长（用 Horizontal + 两个 Static）
 
 
-十一、卡住时怎么排查
+十一、节奏建议
 ----------------------------------------------------------------
-1. 歌单列表是空的
-   - 打印 MUSIC_DIR，确认路径；
-   - 打印 scan_playlists(MUSIC_DIR) 的返回值；
-   - 确认目录有读权限；
-   - 确认不是全被 IGNORED_PLAYLIST_NAMES 排除了。
+第 1 次：卡 1 的字段 + compose + set_songs + CSS，
+        先把 60 首单行列表跑出来。
+第 2 次：_apply_styles + watch_selected + 滚动，
+        验证长歌名、高亮、自动滚动。
+第 3 次：卡 2 隐藏滚动条 + smoke。
+第 4 次：补测试 + 验收。
 
-2. lrc 出现在歌单里
-   - IGNORED_PLAYLIST_NAMES 里有没有 "lrc"；
-   - scan_playlists 的过滤步骤有没有漏。
-
-3. 按 Enter 没反应
-   - _mode 是不是 "playlist"；
-   - PlaylistPane.current_name() 是不是 None；
-   - self.svc 是不是 None；
-   - #root 的 id / current 写对没有。
-
-4. 进入后队列是空的
-   - mpc ls 里有没有这个文件夹；
-   - mpc add 中文 能不能加歌；
-   - 文件夹里有没有音频；
-   - MPD 有没有 update。
-
-5. 中文文件夹 add 不进去
-   - 确认 MPD 的 music_directory 和 UTF-8；
-   - 用 mpc add "中文" 手动试。
-
-6. 歌词全是"暂无歌词"
-   - 歌词有没有迁移到 lrc/<歌单名>/；
-   - 打印 lyrics_path(uri) 看实际路径；
-   - 文件名和音频是否完全一致。
-
-7. 📁 显示成方块
-   - 换 PLAYLIST_ICON = "▸" 或 "🗀"；
-   - 或者用 "[b]▸[/]" 之类的纯文本。
-
-8. 排序不是想要的
-   - 现在是 Unicode 排序：中文、其他、日语、纯音乐；
-   - 要固定顺序，加 PLAYLIST_ORDER 列表，按列表下标排。
-
-
-十二、可选扩展（以后再做）
-----------------------------------------------------------------
-  - Esc 从主界面回歌单：_mode 改回 "playlist"，
-    #root.current 改回 "playlist-screen"，焦点放回 PlaylistPane。
-  - 每个歌单显示歌曲数：scan 时统计音频后缀数量。
-  - 自定义顺序：config 里 PLAYLIST_ORDER。
-  - 记住上次歌单：用 platformdirs 存一个配置文件。
-  - 歌单内搜索 / 过滤。
-  - 从 MPD lsinfo 读歌单（如果想和 MPD 库完全一致）。
-
-
-十三、节奏建议
-----------------------------------------------------------------
-第 1 次：卡 1（core/playlists.py）+ 单测，先把扫描跑通。
-第 2 次：卡 2（MpdService.load_folder）+ 用 mpc 手动验证。
-第 3 次：卡 3（PlaylistPane），先用假数据把列表和选择跑通。
-第 4 次：卡 4（app 接线）+ 第九节歌词迁移 + 验收。
-
-每次只做一张卡，跑一次 ruff / pytest，再往下。
+每次改完先跑一次 App，不要一次全改完再启动。
