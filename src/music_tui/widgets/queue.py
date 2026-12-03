@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.reactive import reactive
@@ -16,48 +17,41 @@ class QueuePane(Pane):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._songs: list[Song] = []
+        self._rows: list[Static] = []
         self.playing: int | None = None
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll():
-            yield Static(id="queue-body", markup=True)
+        yield VerticalScroll(id="queue-scroll")
 
     def on_mount(self) -> None:
-        self._redraw()
+        self.set_songs([])
 
     def watch_selected(self) -> None:
-        self._redraw()
-
-    # 菜单绘画
-    def _redraw(self) -> None:
-        body = self.query_one("#queue-body", Static)
-        if not self._songs:
-            body.update("[dim]队列为空[/]")
-            return
-
-        lines: list[str] = []
-
-        # 选中不播放：反色
-        # 选中播放：反色+蓝色
-        # 非选中但播放：蓝色
-        # 非选中不播放：默认白
-        for i,song in enumerate(self._songs):
-            dur = fmt_time(song.duration)
-            
-            if i == self.selected and i != self.playing:
-                lines.append(f"[reverse] {song.label()} [/] [dim]{dur}[/]")
-            elif i == self.selected and i == self.playing:
-                lines.append(f"[reverse yellow] {song.label()} [/] [dim]{dur}[/]")
-            elif i != self.selected and i == self.playing:
-                lines.append(f"[yellow] {song.label()} [/] [dim]{dur}[/]")  
-            else:
-                lines.append(f"  {song.label()}  [dim]{dur}[/]")
-        body.update("\n".join(lines))
+        self._apply_styles()
+        self._scroll_to_selected()
 
     def set_songs(self, songs: list[Song]) -> None:
+        scroll = self.query_one("#queue-scroll", VerticalScroll)
+        scroll.remove_children()
         self._songs = songs
+        self._rows = []
+        if not songs:
+            scroll.mount(Static("队列为空", classes="queue-empty"))
+            self.selected = 0
+            return
+
+        rows: list[Static] = []
+        for song in songs:
+            text = Text()
+            text.append(song.label())
+            text.append("  ")
+            text.append(fmt_time(song.duration), style="dim")
+            rows.append(Static(text, classes="queue-row", markup=False))
+        scroll.mount_all(rows)
+        self._rows = rows
         self.selected = 0
-        self._redraw()
+        self._apply_styles()
+        scroll.scroll_to(y=0, animate=False)
 
     # 光标移动逻辑
     def move(self, delta: int) -> None:
@@ -87,5 +81,16 @@ class QueuePane(Pane):
             return
         else:
             self.playing = pos
-            self._redraw()
+            self._apply_styles()
 
+    def _apply_styles(self) -> None:
+        for i, row in enumerate(self._rows):
+            row.set_class(i == self.selected, "selected")
+            row.set_class(i == self.playing, "playing") 
+
+    def _scroll_to_selected(self) -> None:
+        if not (0 <= self.selected < len(self._rows)): return
+        scroll = self.query_one("#queue-scroll", VerticalScroll)
+        scroll.scroll_to_widget(self._rows[self.selected], animate=False)
+
+    

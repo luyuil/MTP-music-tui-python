@@ -52,6 +52,30 @@ class MusicTui(App):
             Pane {border: none}
             Pane:focus{border: none}
 
+            #queue-scroll {
+                height: 1fr;
+            }
+            .queue-row {
+                height: 1;
+                text-wrap: nowrap;
+                text-overflow: ellipsis;
+            }
+            .queue-row.selected {
+                background: $accent;
+                color: $text;
+            }
+            .queue-row.playing {
+                color: $warning;
+            }
+            .queue-row.selected.playing {
+                background: $accent;
+                color: $text;
+            }
+            .queue-empty {
+                height: 1;
+                color: $text-muted;
+            }
+
             #queue { width: 1fr; 
                      border: none;
                      border-right: solid #6c7086;
@@ -84,6 +108,12 @@ class MusicTui(App):
 
             #cover .pane-body { content-align: center middle; }
             #musializer .pane-body { content-align: left top; }
+
+            #queue-scroll,
+            #lyrics-scroll,
+            #playlist-scroll {
+                scrollbar-size-vertical: 0;
+            }
 
           """
     BINDINGS: ClassVar[list[BindingType]] = [
