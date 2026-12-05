@@ -124,6 +124,10 @@ class MusicTui(App):
         ("enter", "play_selected", "播放选中"),
         ("left", "page_prev", "上一页"),
         ("right", "page_next", "下一页"),
+        ("escape", "back_playlist", "返回歌单"),
+        ("n", "next_song", "下一首"),
+        ("+", "volume_up", "音量+"),
+        ("-", "volume_down", "音量-"),
     ]
     PAGES: ClassVar[tuple[str, ...]] = ("song-page", "cover-page","visualization-page")
 
@@ -148,7 +152,7 @@ class MusicTui(App):
                         yield Static("song", id="tab-song-page", classes="tab")
                         yield Static("cover", id="tab-cover-page", classes="tab")
                         yield Static("visualization", id="tab-visualization-page", classes="tab")
-                    yield Static("[dim]space 暂停 · ↑/↓ 选择 · enter 播放 · q 退出[/]", id="hint")
+                    yield Static("[dim]space 暂停 · ↑/↓ 选择 · +/- 音量 · enter 播放 · q 退出 · Esc 歌单[/]", id="hint")
 
 
                 with Horizontal(id="body"):
@@ -254,6 +258,7 @@ class MusicTui(App):
         names = [p.name for p in self._playlists]
         self.query_one(PlaylistsPane).set_playlists(names)
 
+    # 进入歌单
     def _enter_playlist(self) -> None:
         if self._mode != "playlist" or self.svc is None: return
         name = self.query_one(PlaylistsPane).current_name()
@@ -298,6 +303,22 @@ class MusicTui(App):
             if pos is None:
                 return 
             self.svc.play(pos)
+
+    # Esc键返回歌单
+    def action_back_playlist(self) -> None:
+        if self._mode != "main": return 
+
+        self._mode = "playlist"
+        root = self.query_one("#root", ContentSwitcher)
+        root.current = "playlist-screen"
+        self.set_focus(self.query_one(PlaylistsPane))
+
+    # 按N切换下一首歌
+    def action_next_song(self) -> None:
+        if self._mode != "main": return
+        if self.svc is None: return 
+
+        self.svc.next()
 
     # 左右键切换UI界面
     def action_page_prev(self) -> None:

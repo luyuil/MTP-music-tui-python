@@ -1,469 +1,435 @@
-music-tui 队列滚动 + 单行列表 + 隐藏滚动条 · 开发任务书
+music-tui 播放控制键 + Esc 返回歌单 · 开发任务书
 ================================================================
 目标：
-  1. 歌单里几十首歌，队列要能跟着上下键自动滚动，
-     让选中行始终在可视区里；
-  2. 一首歌只占一行，长歌名用省略号截断，不再换行；
-  3. 选中高亮只作用在一行，不能再出现"连着几首都是反色"；
-  4. 隐藏 VerticalScroll 右侧那条深蓝灰色的竖向滚动条。
+  1. Esc：从主界面退回歌单选择页，光标停在之前选中的歌单上；
+  2. n：播放当前歌单队列里的下一首；
+  3. + / -：调节 MPD 音量。
 
-重要：
-  第 4 条说的是滚动条（scrollbar），不是 StatusBar 底部的
-  ProgressBar。两者长得有点像，但不是一个东西：
-    - 滚动条：贴在列表右边缘，表示"列表滚到哪了"；
-    - ProgressBar：在状态栏底部，表示"这首歌播到哪了"。
-  这一版只隐藏滚动条，底部 ProgressBar 保持不动。
-
-背景：
-  歌单功能已经可用，进入一个歌单后队列可能有几十首
-  （中文 21、日语 42、纯音乐 11、其他 23）。
-  现在的 QueuePane 是"一个 Static 装所有行"，行数一多
-  就暴露了滚动、换行、markup 泄漏的问题。
+现状：
+  歌单、队列滚动、歌词、封面都已经可用；
+  app.py 的 BINDINGS 里已经加了一条 ("Esc", "back_playlist", ...)，
+  但存在三个问题：
+    - 绑定写的是 "Esc"，Textual 实际不认，按 Esc 不会触发；
+    - action_back_playlist 没有切回 #root 的 playlist-screen；
+    - 没有 set_focus，焦点还留在队列上。
+  n 和音量则完全还没加。
 
 
 零、这一版做什么 / 不做什么
 ----------------------------------------------------------------
 做：
-  - QueuePane 改成"一首歌一个 Static 行"
-  - 固定行高 1，长标题用 text-overflow: ellipsis
-  - 选中/播放高亮改成 CSS class，不再用 [reverse] 标记
-  - 选中变化时自动 scroll_to_widget 到当前行
-  - 用 CSS 把 queue / lyrics / playlist 的竖向滚动条隐藏
+  - 修正 Esc 绑定为 "escape"
+  - 补完 action_back_playlist：切界面 + 聚焦 + 保留歌单光标
+  - 新增 n 键和 action_next_song
+  - 新增 + / - 键和音量动作
+  - 在 _apply_status 里保存当前音量
+  - 更新底部 hint 文案
 
 不做：
-  - 删除 StatusBar 的 ProgressBar
-  - 鼠标点击选歌
-  - 队列搜索、跳转
-  - 滚动动画
-  - 横向滚动条
+  - 静音键（m）
+  - 快进/快退
+  - Esc 时停止播放
+  - 重新扫描歌单目录
+  - 记住"上次播放到哪首"
 
 
-一、先定位现在的三个问题
+一、现状和问题定位
 ----------------------------------------------------------------
-1. 不能滚动到选中行
-   现在 QueuePane.compose() 里是：
-     VerticalScroll()
-       └── Static(id="queue-body", markup=True)
-   所有歌曲拼成一个长字符串。
-   VerticalScroll 本身能滚，但代码只改了 selected，
-   没有把选中行滚进可视区，所以上下键走到后面的歌时
-   画面不动，看起来像"后面的歌没显示"。
+1. Esc 绑定不生效
+   BINDINGS 里写的是：
+     ("Esc", "back_playlist", "返回歌单")
+   我实测过：
+     BINDINGS = [("Esc", "back", ...)] + pilot.press("escape") -> 不触发
+     BINDINGS = [("escape", "back", ...)] + pilot.press("escape") -> 触发
+   Textual 的键名要小写 "escape"。
 
-2. 长歌名换行 + 反色泄漏
-   现在 _redraw() 用：
-     [reverse] 歌名 [/] [dim]03:45[/]
-   一行一个字符串。歌名太长会自动换行，
-   换行后的物理行仍然带着 reverse；如果歌名里再出现
-   "[" 之类的字符，Rich markup 还可能把闭合标签吃掉，
-   于是反色会蔓延到后面几行。
+2. action_back_playlist 不完整
+   现在大致是：
+     if self.svc is None and self._mode: return
+     if self._mode == "main":
+         self._mode = "playlist"
+         self.query_one(PlaylistsPane)
+         self._update_tabs()
+   问题：
+     - 只改了 _mode，没有把 #root.current 切回 "playlist-screen"，
+       界面还停在主界面；
+     - self.query_one(PlaylistsPane) 只是查询，没有 set_focus；
+     - 判断条件 self.svc is None and self._mode 语义不对；
+     - _update_tabs 是主界面用的，返回歌单时不需要。
 
-3. 竖向滚动条
-   VerticalScroll 默认会在右边缘画一条 2 列宽的滚动条，
-   颜色是主题里的深蓝灰。队列有 42 首时它出现在队列
-   右边缘（屏幕中间）；歌词的滚动条出现在歌词区域的
-   边缘。它只表示列表位置，不表示播放进度。
+3. 歌单位置
+   PlaylistsPane.selected 是 reactive，只要不重建控件、
+   不调用 set_playlists，它就会一直保留。
+   所以 Esc 返回时不需要做任何"保存/恢复"，只要别重置它。
 
-   隐藏它的 CSS 是：
-     scrollbar-size-vertical: 0;
-   不是删 ProgressBar。
+4. 音量
+   MpdService 里已经有：
+     def next(self) -> None
+     def setvol(self, volume: int) -> None   # 0~100，内部会 clamp
+   Status 里有 volume: int | None。
+   _apply_status 已经把它显示到 #info，但没有存到 App 字段里。
+   为了连续按 +/- 时能正确累加，需要 self._volume。
 
 
-二、设计决定（先定下来）
+二、设计决定
 ----------------------------------------------------------------
-1. 一首歌一个 Static
-   VerticalScroll#queue-scroll
-     ├── Static(classes="queue-row")   # 第 1 首
-     ├── Static(classes="queue-row")   # 第 2 首
-     └── ...
-   每行的字体/背景/换行互不影响，高亮不会串行。
+1. 键位
 
-2. 行高固定 1
-   .queue-row { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-   Textual 8.2.8 已支持这两个属性，长标题会显示省略号，
-   不会再占第二行。
+   键       动作              生效范围
+   escape   back_playlist     只在主界面
+   n        next_song         只在主界面
+   +        volume_up         主界面和歌单页都可以
+   -        volume_down       主界面和歌单页都可以
 
-3. 高亮用 CSS class，不用 [reverse]
-   选中：class "selected"
-   播放中：class "playing"
-   两者可同时存在。
-   每行只 set_class，不碰 Rich markup，歌名里有 "[" 也不会出事。
+   说明：
+     - Esc 回歌单后音乐继续播放，所以音量仍然允许调；
+     - n 只在主界面，因为歌单页还没有"当前队列"；
+     - 音量是 MPD 全局音量，和当前在哪个页面无关。
 
-4. 选中变化时滚动
-   watch_selected() 里调一次 scroll_to_widget(rows[selected])。
-   行高固定 1，也可以直接用 scroll_to(y=selected)。
+2. Esc 返回
+   - 只切界面，不清空队列、不停止播放；
+   - 不调用 _load_playlists()，避免 set_playlists 把 selected 重置为 0；
+   - 光标位置靠 PlaylistsPane.selected 自己保留；
+   - 返回后焦点放到 PlaylistsPane，上下键继续选歌单。
 
-5. 滚动条用 CSS 隐藏，不删滚动能力
-   #queue-scroll,
-   #lyrics-scroll,
-   #playlist-scroll {
-       scrollbar-size-vertical: 0;
-   }
-   - 滚动条宽度变成 0，视觉上消失；
-   - max_scroll_y 仍然有效，上下键/scroll_to_widget 照常工作；
-   - 不是 display: none，不会影响布局计算。
+3. n 下一首
+   - 直接调 self.svc.next()，交给 MPD 处理；
+   - 队列光标（QueuePane.selected）不强制跟随，
+     播放高亮由 StatusEvent -> set_playing 更新；
+   - 最后一首再按 n 的行为由 MPD 的 single/repeat 决定，
+     不在 App 里特判。
+
+4. 音量
+   - App 里新增 self._volume: int = 0；
+   - _apply_status 里每次同步：
+       self._volume = status.volume or 0
+   - +/- 时先改本地 _volume，再 svc.setvol(self._volume)；
+   - 步长 5，范围 0~100，两端 clamp；
+   - 连续快按时，本地 _volume 保证不会因为状态事件还没回来而只加一次。
+
+5. 文案
+   底部 hint 更新为：
+     space 暂停 · ↑/↓ 选择 · enter 播放 · n 下一首 · +/- 音量 · esc 歌单 · q 退出
 
 
 三、文件划分
 ----------------------------------------------------------------
 修改：
-  src/music_tui/widgets/queue.py     QueuePane 重构
-  src/music_tui/app.py 的 CSS        加 queue-row / 隐藏滚动条
+  src/music_tui/app.py
+
+可选修改：
+  src/music_tui/widgets/playlists.py
+    - 只有在"返回时想刷新歌单列表"时，才需要加 select_name()；
+    - 这一版不做刷新，所以可以先不改。
 
 不需要动：
-  widgets/statusbar.py（ProgressBar 保留）
-  core/playlists.py、widgets/playlists.py、services/mpd.py、
-  core/lyrics.py、widgets/lyrics.py、widgets/cover.py
+  queue.py、lyrics.py、cover.py、statusbar.py、services/mpd.py
 
 
-四、卡 1：QueuePane 改成逐行控件
+四、卡 1：BINDINGS 和 hint
 ----------------------------------------------------------------
-【1.1】字段
+【1.1】BINDINGS
 
-  self._songs: list[Song]
-  self._rows: list[Static]          # 和 _songs 一一对应
-  self.playing: int | None          # 保留
-  selected = reactive(0)            # 保留
+  现在（在 app.py 里）：
+    ("q", "quit", "退出"),
+    ("space", "play_pause", "暂停"),
+    ("down", "row_down", "下移"),
+    ("up", "row_up", "上移"),
+    ("enter", "play_selected", "播放选中"),
+    ("left", "page_prev", "上一页"),
+    ("right", "page_next", "下一页"),
+    ("Esc", "back_playlist", "返回歌单"),
 
-  说明：
-    _rows 和 _songs 必须同长度；重建队列时两者一起重置。
-
-【1.2】compose
-
-  只产出一个滚动容器，记得加 id：
-    VerticalScroll(id="queue-scroll")
-
-  不要在 compose 里创建歌曲行，行由 set_songs 动态挂载。
-  Pane 的默认 compose 会被覆盖，不用调 super().compose()。
-
-【1.3】on_mount
-
-  启动时队列还是空的，调用一次 set_songs([])，
-  让界面显示"队列为空"。
-
-【1.4】set_songs(songs: list[Song]) -> None
-
-  步骤：
-    1. scroll = self.query_one("#queue-scroll", VerticalScroll)
-    2. scroll.remove_children()
-    3. self._songs = songs
-    4. self._rows = []
-    5. if not songs:
-         在 scroll 里挂一个 Static("队列为空", classes="queue-empty")
-         self.selected = 0
-         return
-    6. 为每首歌创建一个 Static：
-         - 文本用 Rich Text 拼：歌名 + 两个空格 + fmt_time(duration)
-         - 时长部分用 "dim" 样式
-         - classes="queue-row"
-         - markup=False（用 Text 时也不该让 markup 生效）
-    7. scroll.mount_all(rows)
-    8. self._rows = rows
-    9. self.selected = 0
-   10. _apply_styles()
-   11. scroll.scroll_to(y=0, animate=False)
-
-  可用 API：
-    Container.mount(widget) / mount_all(list)
-    Widget.remove_children()
-    Static(renderable, *, markup=False)
-    ScrollView.scroll_to(y=..., animate=False)
+  改成：
+    ("q", "quit", "退出"),
+    ("space", "play_pause", "暂停"),
+    ("down", "row_down", "下移"),
+    ("up", "row_up", "上移"),
+    ("enter", "play_selected", "播放选中"),
+    ("n", "next_song", "下一首"),
+    ("+", "volume_up", "音量+"),
+    ("-", "volume_down", "音量-"),
+    ("escape", "back_playlist", "返回歌单"),
+    ("left", "page_prev", "上一页"),
+    ("right", "page_next", "下一页"),
 
   注意：
-    - mount / mount_all / remove_children 返回 awaitable，
-      但可以直接调用，不用 await；
-    - 不要在这里 sleep 或等 MPD。
+    - "Esc" 必须改成小写 "escape"；
+    - "+" 和 "-" 直接写符号即可，Textual 能识别；
+    - 不需要写 "plus"/"minus"，虽然它们会被归一化，
+      但 BINDINGS 里统一用符号更直观。
 
-【1.5】_apply_styles
+【1.2】hint
 
-  签名：
-    def _apply_styles(self) -> None:
+  compose 里那行 Static 改成：
 
-  步骤：
-    for i, row in enumerate(self._rows):
-        row.set_class(i == self.selected, "selected")
-        row.set_class(i == self.playing, "playing")
+    "[dim]space 暂停 · ↑/↓ 选择 · enter 播放 · n 下一首 · +/- 音量 · esc 歌单 · q 退出[/]"
 
-  说明：
-    - 每次只改 class，不重建控件；
-    - 所有行都显式 set_class(False/True)，不要只处理旧行和新行，
-      否则换队列时可能残留；
-    - selected 越界时不会匹配任何行，安全。
+  如果太长，可以删掉一部分，但至少保留 n / +/- / esc。
 
-【1.6】watch_selected
+【1.3】边界
 
-  选中变化时做两件事：
-    1. _apply_styles()
-    2. _scroll_to_selected()
-
-  签名保持不变：def watch_selected(self) -> None:
-
-【1.7】_scroll_to_selected
-
-  签名：
-    def _scroll_to_selected(self) -> None:
-
-  步骤：
-    1. if not (0 <= self.selected < len(self._rows)): return
-    2. scroll = self.query_one("#queue-scroll", VerticalScroll)
-    3. scroll.scroll_to_widget(self._rows[self.selected], animate=False)
-
-  说明：
-    - 行高固定 1，scroll_to_widget 会把该行滚进可视区；
-    - 不要在 set_songs 刚 mount 完立刻依赖它，
-      set_songs 里显式 scroll_to(y=0) 更稳；
-    - 如果发现第一次按键滚动没生效，可以在
-      watch_selected 里改用 scroll_to(y=self.selected)，
-      行高 1 时这个公式是可靠的。
-
-【1.8】set_playing
-
-  签名：
-    def set_playing(self, pos: int | None) -> None:
-
-  步骤：
-    1. if pos == self.playing: return
-    2. self.playing = pos
-    3. _apply_styles()
-
-  不要在这里重建行，也不要滚动。
-
-【1.9】move / current_position / uri_at
-
-  这三个保持不变：
-    move(delta)：取模循环，选中变化后由 watch_selected 负责滚动；
-    current_position()：返回 selected 或 None；
-    uri_at(pos)：越界返回 None。
-
-【1.10】CSS：行样式
-
-  在 app.py 的 CSS 里加：
-
-    #queue-scroll {
-        height: 1fr;
-    }
-
-    .queue-row {
-        height: 1;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }
-
-    .queue-row.selected {
-        background: $accent;
-        color: $text;
-    }
-
-    .queue-row.playing {
-        color: $warning;
-    }
-
-    .queue-row.selected.playing {
-        background: $accent;
-        color: $text;
-    }
-
-    .queue-empty {
-        height: 1;
-        color: $text-muted;
-    }
-
-  说明：
-    - 如果觉得 $accent 太蓝，换成 $boost 或 $surface-lighten-2；
-    - text-wrap / text-overflow 是 Textual 8.2.8 支持的；
-    - 行高必须显式 1，否则 Static 默认按内容高度走。
-
-【1.11】边界
-
-  - 空队列：只挂占位，_rows 为空，move 不动作；
-  - 一首歌：上下键原地不动；
-  - 歌名里有 "["：不用 escape，因为不再走 markup；
-  - 队列从 42 首切到 21 首：set_songs 重建，selected 归 0；
-  - playing 是 None：没有行加 playing；
-  - playing 超出新队列长度：不会匹配任何行，安全；
-  - 切换歌单时 QueueEvent 会触发 set_songs，重新挂载。
+  - 在歌单页按 n：不应该有反应；
+  - 在歌单页按 Esc：也不应该有反应（已经是最外层）；
+  - 在主界面按 Esc：回歌单；
+  - 按键大小写：escape 用小写，n 用小写，+/- 用符号。
 
 
-五、卡 2：隐藏竖向滚动条
+五、卡 2：Esc 返回歌单
 ----------------------------------------------------------------
-【2.1】先确认要隐藏哪个
+【2.1】App 字段
 
-  1. QueuePane 的滚动容器：
-       #queue-scroll
-     compose 里要写成 VerticalScroll(id="queue-scroll")。
-  2. LyricsPane 的滚动容器：
-       #lyrics-scroll
-  3. 歌单选择页的滚动容器：
-       #playlist-scroll
+  __init__ 里已经有：
+    self._mode: str = "playlist"
 
-  如果你只想隐藏队列和歌词，可以不加 #playlist-scroll；
-  但三个一起加更统一，避免歌单多了以后又冒出一条。
+  不需要新增字段；歌单光标由 PlaylistsPane.selected 保留。
 
-【2.2】CSS
+【2.2】重写 action_back_playlist
 
-  在 app.py 的 CSS 里加：
+  签名：
+    def action_back_playlist(self) -> None:
 
-    #queue-scroll,
-    #lyrics-scroll,
-    #playlist-scroll {
-        scrollbar-size-vertical: 0;
-    }
+  步骤：
+    1. if self._mode != "main": return
+    2. self._mode = "playlist"
+    3. root = self.query_one("#root", ContentSwitcher)
+       root.current = "playlist-screen"
+    4. self.set_focus(self.query_one(PlaylistsPane))
 
   说明：
-    - 这是"把滚动条宽度设为 0"，不是 display: none；
-    - 滚动能力还在，max_scroll_y 不变；
-    - show_vertical_scrollbar 可能仍返回 True，但宽度 0，
-      屏上不会画出来；
-    - 不要用 scrollbar-color 去改成背景色，那样只是"隐形"，
-      仍然占 2 列宽度。
+    - 不要调用 _load_playlists()；
+    - 不要调用 set_playlists()；
+    - 不要清空队列 / 停止播放；
+    - 不要调用 _update_tabs()；
+    - 不要重置 PlaylistsPane.selected。
 
-【2.3】验证
+  可选：
+    如果以后想在返回时刷新歌单目录，需要先在 PlaylistsPane 里加：
+      def select_name(self, name: str | None) -> None:
+          if name in self._names:
+              self.selected = self._names.index(name)
+    返回时先记下 name，再刷新，再 select_name(name)，
+    这样才不会丢位置。
 
-  .venv/bin/python -c "
-  from music_tui.app import MusicTui
-  ...
-  "
-  或在 run_test 里：
+【2.3】为什么 selected 能保留
 
-    v = app.query_one("#queue-scroll", VerticalScroll)
-    assert v.scrollbar_size_vertical == 0
-    v.scroll_to(y=20, animate=False)
-    assert v.scroll_offset.y == 20
-
-  第二行确认"隐藏了滚动条但还能滚"。
+  PlaylistsPane 一直挂载在 #root 里，只是被 ContentSwitcher 隐藏；
+  selected 是控件自己的 reactive，不会被 display 切换清掉。
+  所以只要不重建它，位置就还在。
 
 【2.4】边界
 
-  - 队列 42 首：bar_size = 0，列表仍然能滚到第 42 首；
-  - 歌词 48 行：同上；
-  - 歌单只有 4 个：本来没有滚动条，加了也不影响；
-  - 以后加横向滚动：用 scrollbar-size-horizontal 单独控制，
-    这一版不用管。
-
-【2.5】不要动 ProgressBar
-
-  StatusBar 底部的 ProgressBar 是另一回事：
-    - 它是水平进度条，表示当前歌曲播放位置；
-    - 这一版保留它。
-  如果以后也觉得它不好看，再单独做一次"删除 ProgressBar"，
-  不要和滚动条混在一起改。
+  - 从没进过歌单就按 Esc：_mode 是 "playlist"，直接 return；
+  - 已经在歌单页按 Esc：return；
+  - 进入歌单后光标在第 3 个，Esc 回来仍在第 3 个；
+  - 返回时音乐继续播放，_pump 继续更新隐藏的队列/歌词。
 
 
-六、卡 3：为什么"连着几首反色"会消失
+六、卡 3：n 下一首
 ----------------------------------------------------------------
-旧实现的问题链：
+【3.1】动作
 
-  1. 所有行拼成一个字符串，交给一个 Static；
-  2. Static 会自动换行，行；长歌名占两
-  3. [reverse] 是 Rich 的样式标记，不是"行背景"；
-  4. 歌名里出现 "[" 时，markup 解析可能把后面的
-     [/] 当成别的标签，样式就泄漏到后面的行。
+  签名：
+    def action_next_song(self) -> None:
 
-新实现：
+  步骤：
+    1. if self._mode != "main": return
+    2. if self.svc is None: return
+    3. self.svc.next()
 
-  - 每行一个 Static，样式作用在控件上；
-  - 行高固定 1 + ellipsis，不会换行；
-  - markup=False / 使用 Rich Text，歌名里的 "[" 只是普通字符；
-  - selected / playing 是 CSS class，每行独立。
+  说明：
+    - MpdService.next() 已经存在，内部 send("next")；
+    - 下一首播放后，MPD 会推 StatusEvent，
+      _apply_status -> QueuePane.set_playing 更新高亮；
+    - 歌词/封面由 _maybe_load_lyrics / _maybe_load_cover 跟着切；
+    - 不需要手动改 QueuePane.selected。
 
-所以要做的是"换结构"，不是继续在字符串里调 [reverse]。
+【3.2】边界
+
+  - 歌单队列只有一首：next 的行为由 MPD 决定；
+  - 最后一首：MPD 可能停止或循环，取决于 single/repeat；
+  - 歌单页按 n：不动作；
+  - svc 未连接：不动作，不崩。
 
 
-七、卡 4：测试
+七、卡 4：音量 + / -
 ----------------------------------------------------------------
-【4.1】QueuePane 无头测试
+【4.1】App 字段
 
-  用 run_test 挂一个只含 QueuePane 的小 App：
-    - set_songs 60 首，断言 len(_rows) == 60；
-    - 每行 size.height == 1；
-    - 长歌名的 content_size.height == 1；
-    - move(59)，selected == 59；
-    - 只有第 59 行有 selected class；
-    - 第 59 行的 region 在 scroll 视口内；
-    - set_playing(30)，第 30 行有 playing class；
-    - set_songs([])，显示"队列为空"，_rows == []。
+  __init__ 里加：
+    self._volume: int = 0
 
-【4.2】滚动条测试
+  说明：
+    - 初始 0，等第一个 StatusEvent 到达后会被真实音量覆盖；
+    - 如果担心启动时按 + 只加到 5，可以先设 50，
+      但不建议，容易和真实音量不一致。
 
-    - queue/lyrics/playlist 的 scrollbar_size_vertical == 0；
-    - scroll_to(y=20) 后 scroll_offset.y == 20；
-    - 截图/肉眼确认右边缘没有竖条。
+【4.2】_apply_status 同步音量
 
-【4.3】整机 smoke
+  现在 _apply_status 里有一行：
+    self.query_one("#info", Static).update(f"vol {status.volume or 0}  [b]{icon}[/]")
 
-  - 用 fake svc 启动，QueueEvent 塞 42 首歌；
-  - 连续 action_row_down，检查 selected 和 scroll_offset 变化；
-  - 切到 song/cover 页，确认队列/歌词边缘没有竖条；
-  - 歌单选择、Enter 进入、歌词显示不受影响；
-  - 状态栏底部 ProgressBar 仍然存在（这一版不删它）。
+  在它前面加：
+    self._volume = status.volume or 0
 
-【4.4】静态检查
+  这样每次 MPD 推状态，App 的本地音量都同步。
 
-  .venv/bin/ruff check src/ scripts/
-  .venv/bin/mypy src/music_tui
+【4.3】音量动作
+
+  可以写一个内部方法：
+    def _change_volume(self, delta: int) -> None:
+
+  步骤：
+    1. if self.svc is None: return
+    2. self._volume = max(0, min(100, self._volume + delta))
+    3. self.svc.setvol(self._volume)
+
+  两个 action 只是转发：
+    def action_volume_up(self):   self._change_volume(+5)
+    def action_volume_down(self): self._change_volume(-5)
+
+  说明：
+    - 音量允许在歌单页和主界面调；
+    - 不需要判 _mode；
+    - MpdService.setvol 内部也会 clamp，双保险；
+    - 连续快按时，本地 _volume 保证每次都在上一次基础上加。
+
+【4.4】显示更新
+
+  最省事的做法：
+    只改 _volume 并 send setvol，等 MPD 的 StatusEvent 回来，
+    _apply_status 自动刷新 #info。
+
+  如果觉得显示慢半拍，可以在 _change_volume 里立刻更新一次：
+    icon = "▶" if self._last and self._last.state == "play" else "⏸"
+    self.query_one("#info", Static).update(f"vol {self._volume}  [b]{icon}[/]")
+
+  但注意：
+    - 下一帧 _apply_status 可能用旧音量覆盖一次，然后才到新值；
+    - 第一版建议先不做立即更新，减少重复逻辑。
+
+【4.5】边界
+
+  - 音量 0 再按 -：保持 0；
+  - 音量 100 再按 +：保持 100；
+  - MPD 没连上：_change_volume 直接 return；
+  - status.volume 是 None：_volume 会被设为 0，
+    按 + 从 5 开始；
+  - 键盘布局导致 + 发的是 "="：可以额外加一条
+      ("=", "volume_up", "音量+")
+    但这会和 "=" 的默认行为无关，按需添加。
 
 
-八、验收清单
+八、卡 5：测试
 ----------------------------------------------------------------
-  [ ] 队列里一首歌只占一行
-  [ ] 长歌名显示省略号，不换行
-  [ ] 上下键移动到屏幕外的歌时，列表自动滚动
-  [ ] 任何时候只有一行有 selected 背景
-  [ ] 播放中的行有独立颜色，不会和选中行混在一起
-  [ ] 队列、歌词、歌单页右边缘都没有深蓝竖条
-  [ ] 隐藏滚动条后，上下键仍能滚到最后一首
-  [ ] 底部 StatusBar 的 ProgressBar 还在（这一版不删）
-  [ ] 歌单选择 / Enter / 歌词 / 封面都正常
-  [ ] ruff / mypy / 手写测试通过
+【5.1】Esc 返回 + 保留位置
+
+  用 fake svc 启动 App：
+    1. 在歌单页 move(2)，selected == 2；
+    2. Enter 进入歌单，_mode == "main"；
+    3. pilot.press("escape")；
+    4. 断言：
+         _mode == "playlist"
+         #root.current == "playlist-screen"
+         PlaylistsPane.selected == 2
+         focused 是 PlaylistsPane
+
+【5.2】n 下一首
+
+    1. 进入歌单，_mode == "main"；
+    2. pilot.press("n")；
+    3. fake svc 记录到 ("next",) 一次；
+    4. 在歌单页按 n：不记录。
+
+【5.3】音量
+
+    1. fake svc 记录 setvol；
+    2. _volume 设 50，按 "+" -> setvol(55)，_volume 55；
+    3. 按 "-" -> setvol(50)；
+    4. 连按多次到 100 以上，最后一次 setvol(100)；
+    5. 连按多次到 0 以下，最后一次 setvol(0)；
+    6. 歌单页按 +/- 也能触发（音量是全局的）。
+
+【5.4】绑定名字
+
+  - 用 "escape" 而不是 "Esc"；
+  - pilot.press("escape") 能触发 action_back_playlist；
+  - pilot.press("+") / pilot.press("-") 能触发音量动作。
+
+【5.5】静态检查
+
+  .venv/bin/ruff check src/music_tui/app.py
+  .venv/bin/mypy src/music_tui/app.py
 
 
-九、卡住时怎么排查
+九、验收清单
 ----------------------------------------------------------------
-1. 右边缘还有竖条
-   - 选择器写错了：确认是 #queue-scroll / #lyrics-scroll /
-     #playlist-scroll；
-   - QueuePane 的 compose 里有没有加 id="queue-scroll"；
-   - 用 query_one 检查 scrollbar_size_vertical 是不是 0。
-
-2. 隐藏后滚不动了
-   - scrollbar-size-vertical: 0 只改宽度，不该影响滚动；
-   - 检查 max_scroll_y 是否大于 0；
-   - 检查 scroll_to_widget 是不是在布局前调用。
-
-3. 所有行还是两行高
-   - .queue-row 的 CSS 有没有生效；
-   - 检查是不是还在用老的 #queue-body 单 Static 方案。
-
-4. 还是多行反色
-   - 是否残留 [reverse] markup；
-   - 是否还在用一个 Static 拼所有行；
-   - _apply_styles 有没有清除所有行的旧 class。
-
-5. 状态栏底部还有一条进度条
-   - 那是 ProgressBar，不是滚动条；
-   - 这一版保留，属于预期行为。
-
-6. 歌名里的 "[" 显示异常
-   - Static 是否 markup=False；
-   - 是否用了 Rich Text 而不是字符串拼接。
+  [ ] 主界面按 Esc 回到歌单页
+  [ ] 返回后光标停在之前选中的歌单
+  [ ] 返回后焦点在歌单列表，上下键能继续选
+  [ ] 返回时音乐继续播放，队列不清空
+  [ ] 歌单页按 Esc 无反应
+  [ ] 主界面按 n 播放下一首
+  [ ] 歌单页按 n 无反应
+  [ ] 按 + 音量 +5，按 - 音量 -5
+  [ ] 音量到 0 / 100 后不再越界
+  [ ] 歌单页也能调音量
+  [ ] 底部 hint 包含 n / +/- / esc
+  [ ] q / space / 上下 / Enter / 左右切页不受影响
+  [ ] ruff / mypy 通过
 
 
-十、可选扩展（以后再做）
+十、卡住时怎么排查
 ----------------------------------------------------------------
-  - 删除 StatusBar 的 ProgressBar（如果也不想要）
-  - 鼠标点击某行播放
-  - 播放中的行前面加 ▶ 图标
-  - 队列顶部显示"共 N 首"
-  - 搜索 / 跳转
-  - 行尾单独右对齐时长（用 Horizontal + 两个 Static）
+1. 按 Esc 没反应
+   - BINDINGS 里是不是还写着 "Esc"；
+   - 改成小写 "escape"；
+   - 用 pilot.press("escape") 测，不要用 "Esc"。
+
+2. Esc 改了 _mode，但界面没变
+   - 有没有设置 #root.current = "playlist-screen"；
+   - ContentSwitcher 的 id 是不是 #root。
+
+3. 返回后光标被重置到第一个
+   - 是不是在 action_back_playlist 里调了 _load_playlists()；
+   - 或者调了 PlaylistsPane.set_playlists()；
+   - 两者都会把 selected 设成 0，返回时不要调。
+
+4. 返回后上下键还在动队列
+   - 有没有 set_focus(PlaylistsPane)；
+   - _mode 是否已经设为 "playlist"。
+
+5. n 没反应
+   - _mode 是不是 "main"；
+   - svc 是不是 None；
+   - BINDINGS 里有没有 ("n", "next_song", ...)；
+   - MpdService.next() 是否被调用。
+
+6. 音量不变
+   - _change_volume 有没有调 svc.setvol；
+   - _volume 是否被 _apply_status 覆盖成旧值；
+   - MPD 是否禁用了 volume（某些输出设备没有 mixer）。
+
+7. 按 + 没反应
+   - 键盘布局可能把 + 发成 "="；
+   - 临时加 ("=", "volume_up", ...) 试试。
 
 
-十一、节奏建议
+十一、可选扩展（以后再做）
 ----------------------------------------------------------------
-第 1 次：卡 1 的字段 + compose + set_songs + CSS，
-        先把 60 首单行列表跑出来。
-第 2 次：_apply_styles + watch_selected + 滚动，
-        验证长歌名、高亮、自动滚动。
-第 3 次：卡 2 隐藏滚动条 + smoke。
-第 4 次：补测试 + 验收。
+  - m 静音：记录 muted 前的音量，再 setvol(0)
+  - space 在歌单页也能暂停
+  - Esc 时停止播放（如果希望回歌单就暂停）
+  - 重进同一个歌单时不 reload，直接恢复队列
+  - 音量步长做成配置
+  - 左右键快进/快退
 
-每次改完先跑一次 App，不要一次全改完再启动。
+
+十二、节奏建议
+----------------------------------------------------------------
+第 1 次：卡 1 + 卡 2，先把 Esc 返回和光标保留跑通。
+第 2 次：卡 3，n 下一首 + 高亮/歌词跟随。
+第 3 次：卡 4，音量 +/-，验证连续按和边界。
+第 4 次：卡 5 测试 + 验收。
+
+每改完一条就启动 App 按一次，不要四条一起改完再测。
