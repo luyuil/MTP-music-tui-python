@@ -126,6 +126,7 @@ class MusicTui(App):
         ("right", "page_next", "下一页"),
         ("escape", "back_playlist", "返回歌单"),
         ("n", "next_song", "下一首"),
+        ("p", "prev_song", "上一首"),
         ("+", "volume_up", "音量+"),
         ("-", "volume_down", "音量-"),
     ]
@@ -139,6 +140,7 @@ class MusicTui(App):
         self._cover_uri: str | None = None
         self._cover_data: bytes | None = None
         self._lyrics_uri: str | None = None
+        self._volume: int = 0
         self._page_index = 0
         self._mode: str = "playlist"
         self._playlists: list[Playlist] = []
@@ -214,6 +216,7 @@ class MusicTui(App):
         self.query_one("#total", Static).update(fmt_time(status.duration))
         self.query_one("#elapsed", Static).update(fmt_time(status.position()))
         icon = "▶" if status.state == "play" else "⏸"
+        self._volume = status.volume or 0
         self.query_one("#info", Static).update(f"vol {status.volume or 0}  [b]{icon}[/]")
         self.query_one(QueuePane).set_playing(status.song)
 
@@ -270,6 +273,12 @@ class MusicTui(App):
         self.set_focus(self.query_one("#queue"))
         self._update_tabs()
 
+    # 内部音量控制
+    def _change_volume(self, delta: int) -> None:
+        if self.svc is None: return
+        self._volume = max(0, min(100, self._volume + delta))
+        self.svc.setvol(self._volume)
+
     #-----------按键动作-----------
     # 空格暂停
     def action_play_pause(self) -> None:
@@ -320,6 +329,13 @@ class MusicTui(App):
 
         self.svc.next()
 
+    # 按P切换上一首歌
+    def action_prev_song(self) -> None:
+        if self._mode != "main": return
+        if self.svc is None: return 
+
+        self.svc.previous()
+
     # 左右键切换UI界面
     def action_page_prev(self) -> None:
         if self._mode == "playlist": return
@@ -350,3 +366,11 @@ class MusicTui(App):
         for page_id in self.PAGES:
             tab = self.query_one(f"#tab-{page_id}")
             tab.set_class(page_id == current, "active")
+
+    # 音量+5
+    def action_volume_up(self):
+        self._change_volume(+5)
+
+    # 音量-5
+    def action_volume_down(self):
+            self._change_volume(-5)
