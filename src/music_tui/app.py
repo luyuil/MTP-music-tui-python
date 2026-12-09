@@ -374,3 +374,22 @@ class MusicTui(App):
     # 音量-5
     def action_volume_down(self):
             self._change_volume(-5)
+
+    #---------------- 增加鼠标点击事件 ------------------#
+
+    def _goto_page(page_id):
+        pass
+
+    def on_click(event):
+        pass
+
+    def on_queue_pane_song_activated(message):
+        pass
+
+    def on_playlists_pane_playlist_activated(message):
+        pass
+
+    # 处理seek_requested消息，自动跳转对应播放位置
+    def on_progress_bar_seek_requested(self, message: ProgressBar.SeekRequested) -> None:
+        if self.svc is not None:
+            self.svc.seek(message.seconds)
