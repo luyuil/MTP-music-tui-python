@@ -182,6 +182,22 @@ music-tui 鼠标操作 · 开发任务书（示例版）
     算下一个 page_id、设置 #pages.current、
     cover 模式交换 #queue / #right、设置 cover-mode、更新 tab 高亮。
 
+    def _switch_page(self, delta: int) -> None:
+        count = len(self.PAGES)
+        self._page_index = (self._page_index + delta) % count
+        page_id = self.PAGES[self._page_index]
+        switcher = self.query_one("#pages", ContentSwitcher)
+        switcher.current = page_id
+        body = self.query_one("#body")
+        queue = self.query_one("#queue")
+        right = self.query_one("#right")
+        if page_id == "cover-page":
+            body.move_child(right, before=queue)
+        else:
+            body.move_child(queue, before=right)
+        body.set_class(page_id == "cover-page", "cover-mode")
+        self._update_tabs()
+
   点击需要“直接跳到指定页”，所以把后半段拆出来，
   新建一个函数，名字你自己定，比如 _goto_page(page_id)。
   它负责：
@@ -258,7 +274,7 @@ music-tui 鼠标操作 · 开发任务书（示例版）
   为什么 y 可以直接当行号：
     - 一个歌单占一行；
     - body 只有水平 padding，没有垂直 padding；
-    - 当前四个歌单名都很短，不会换行。
+   - 当前四个歌单名都很短，不会换行。
 
 【3.3】App 的处理函数
 

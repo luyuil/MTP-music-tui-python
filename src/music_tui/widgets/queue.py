@@ -14,6 +14,8 @@ from music_tui.widgets.statusbar import fmt_time
 class QueuePane(Pane):
     selected = reactive(0)               # 假焦点行
 
+    
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._songs: list[Song] = []

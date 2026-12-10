@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from rich.markup import escape
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.message import Message
 from textual.reactive import reactive
 from textual.widgets import Static
 
@@ -12,6 +14,23 @@ from music_tui.widgets.pane import Pane
 
 class PlaylistsPane(Pane):
     selected = reactive(0)
+
+    # 鼠标点击事件
+    class PlaylistActivated(Message):
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.selected = index
+
+    def on_click(self, event: events.Click) -> None:
+        widget = event.widget
+        if widget is None or widget.id != "playlist-body": return 
+
+        if 0 <= event.y < len(self._names):
+            self.selected = event.y
+        else: return
+
+        self.post_message(self.PlaylistActivated(self.selected))
+        event.stop()
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
 from textual.containers import Horizontal, Vertical
@@ -376,18 +377,44 @@ class MusicTui(App):
             self._change_volume(-5)
 
     #---------------- 增加鼠标点击事件 ------------------#
+    # 根据page_id跳转到对应UI界面
+    def _goto_page(self, page_id) -> None:
+        if page_id not in self.PAGES:
+            return
+        self._page_index = self.PAGES.index(page_id)
 
-    def _goto_page(page_id):
+        switcher = self.query_one("#pages", ContentSwitcher)
+        switcher.current = page_id
+        
+        body = self.query_one("#body")
+        queue = self.query_one("#queue")
+        right = self.query_one("#right")       
+        if page_id == "cover-page":
+            body.move_child(right, before=queue)
+        else:
+            body.move_child(queue, before=right)
+        body.set_class(page_id == "cover-page", "cover-mode")
+        self._update_tabs()
+
+    # 鼠标点击更新page_id
+    def on_click(self, event: events.Click) -> None:
+        widget = event.widget
+        if widget is None or widget.id is None: return 
+
+        if not widget.id.startswith("tab-"): return
+
+        page_id = widget.id.removeprefix("tab-")
+        if page_id not in self.PAGES: return
+
+        self._goto_page(page_id)
+        event.stop()
+
+    def on_queue_pane_song_activated(self,message) -> None:
         pass
 
-    def on_click(event):
-        pass
-
-    def on_queue_pane_song_activated(message):
-        pass
-
-    def on_playlists_pane_playlist_activated(message):
-        pass
+    def on_playlists_pane_playlist_activated(self, _message:PlaylistsPane.PlaylistActivated) -> None:
+        if self.svc is not None and self._mode == "playlist":
+            self._enter_playlist()
 
     # 处理seek_requested消息，自动跳转对应播放位置
     def on_progress_bar_seek_requested(self, message: ProgressBar.SeekRequested) -> None:
