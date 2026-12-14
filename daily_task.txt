@@ -1,519 +1,771 @@
-music-tui 鼠标操作 · 开发任务书（示例版）
+music-tui 可视化（C + Python）· 开发任务书
 ================================================================
 目标：
-  1. 点击歌单列表里的某一项，进入那个歌单；
-  2. 点击队列里的某一首歌，播放那一首；
-  3. 鼠标滚轮滚动歌曲列表；
-  4. 点击顶部 song / cover / visualization，切到对应页面；
-  5. 点击底部进度条的某个位置，seek 到对应时间，
-     播放位置和歌词跟着走。
+  1. 在 GNOME 终端里，根据当前播放的歌显示频谱律动；
+  2. 底层 DSP（解码、FFT、频带、平滑）用 C 写，Python 只做粘合；
+  3. 用 musializer 的算法思路，不搬它的 raylib/OpenGL 界面；
+  4. 学会一个项目里 C 和 Python 如何分工、编译、调用、调试。
 
-这份文档的写法：
-  - 整份文档只在“进度条”这一处给完整代码，因为它是
-    “控件点击 -> 发消息 -> App 处理”这个模式的第一次出现；
-  - 队列、歌单是同一个模式，只给思路、步骤和边界；
-  - tab 是另一种模式（App 层直接处理点击），只给步骤；
-  - 滚轮先测 Textual 自带行为，只给判断方法。
+本次只做：终端条形频谱 + 与 MPD 播放同步。
+不包含：Kitty 图片协议、像素级渲染、OpenGL、封面原图、视频录制。
 
-零、这一版做什么 / 不做什么
+
+零、先读 musializer：它到底怎么做的
 ----------------------------------------------------------------
-做：
-  - 四个点击目标：tab、歌单项、队列歌曲行、进度条
-  - 滚轮滚动队列
-  - 用 Textual 的 Message 把点击结果从控件传给 App
+不要先改自己的项目。先读 /home/lwq/musializer，重点看：
 
-不做：
-  - 拖拽进度条
-  - 双击 / 右键菜单
-  - 点击歌词行跳转
-  - 鼠标框选、复制
-  - 触摸板手势（滚轮事件已经覆盖）
+  src/plug.c:
+    72         FFT_SIZE = 8192
+    255-285    fft()            基 2 迭代 FFT
+    287-292    amp()            幅度 = log(实部² + 虚部²)
+    294-336    fft_analyze()    加窗、FFT、对数分带、归一化、平滑
+    338-427    fft_render()     柱、拖影、圆点（OpenGL 绘制）
+    429-433    fft_push()       把新采样推进窗口
+    436-443    audio callback   raylib 音频回调，把左声道采样推给 FFT
+  src/musializer.c                raylib 窗口、加载 Music、主循环
+  thirdparty/raylib-5.5/src/external/
+    dr_mp3.h / dr_flac.h / dr_wav.h   解码库（单头文件）
+
+musializer 的数据流：
+
+  音频文件
+    -> raylib Music 解码
+    -> audio callback 把每个采样推进 FFT 输入窗口
+    -> 每帧 fft_analyze()
+         Hann 窗
+         FFT（8192）
+         对数幅度
+         对数频率分带（1.06 倍递增）
+         按最大值归一化
+         平滑 out_smooth 与拖影 out_smear
+    -> fft_render() 用 out_smooth/out_smear 画柱子/拖影/圆
+    -> raylib 显示
+
+它的关键参数：
+
+  - FFT 长度：8192
+  - 窗函数：Hann，w[i] = 0.5 - 0.5*cos(2*PI*i/(N-1))
+  - 幅度：logf(re² + im²)，不是 sqrt，也不是线性
+  - 分带：从 bin 1.0 开始，每次 f = ceilf(f * 1.06)，
+          在 [f, 下一次 f) 的 bin 里取最大幅度，直到 N/2；
+          这样大约得到 104 个对数频带（按实际循环计算，不要写死）
+  - 归一化：记录所有频带里的 max_amp，再让每个频带除以 max_amp
+  - 平滑：smooth += (log_band - smooth) * 8 * dt
+  - 拖影：smear  += (smooth   - smear)  * 3 * dt
+  - 柱子高度：约 boundary.height * (2/3) * smooth
+  - 颜色：第 i 个频带 hue = i / m，HSV 饱和 0.75、明度 1.0
+
+你现在要做的不是把 raylib 搬过来，而是把“解码 -> 采样窗口 ->
+FFT -> 分带 -> 平滑”这一段分析和 bar 数据搬到自己的 C 库里。
+fft_render 的柱/拖影/圆是 OpenGL 绘制，这一版不做；终端只画柱子
+（拖影可以以后用更暗的颜色近似）。
 
 
-一、先看一个完整例子：点击进度条 seek
+一、本项目怎么分工
 ----------------------------------------------------------------
-这是整份文档唯一一段完整代码。
-先把它看懂，后面歌单和队列都是同一个套路。
+  工作                          放 C 还是 Python
+  音频解码（mp3/flac/wav）       C
+  采样窗口、FFT、对数分带         C
+  幅度归一化、平滑、拖影          C
+  当前解码位置、seek、EOF         C
+  选哪首歌、MPD 状态/位置         Python
+  路径拼接、文件是否存在          Python
+  Textual 控件、字符画、颜色      Python
+  定时器、页面可见性判断          Python
+  错误显示 / 日志                 Python（C 返回错误码）
 
-【1.1】现有基础
+职责原则：
 
-  src/music_tui/widgets/statusbar.py 里的 ProgressBar 已经有：
-    - progress：当前播放秒数（reactive）
-    - duration：总秒数（reactive）
-    - render()：把进度画成 ─ 和 ●
-    - size.width：控件当前宽度
+  - C 不 include Python.h，不认 MPD，不认 Textual，不认识 URI；
+  - C 只接收“文件路径”和“dt 秒数”，输出一组 0~1 的 float；
+  - Python 不逐采样循环，不 hand-written FFT；
+  - Python 每个 UI tick 只从 C 拿 100 多个 float，很便宜。
 
-  App 的 _pump 里已经在更新 progress；
-  _apply_status 里已经在更新 duration；
-  MpdService 里已经有 seek(seconds)。
+为什么用“共享库 + ctypes”，而不是写 CPython 扩展：
 
-【1.2】完整代码
+  方案                  优点                         代价
+  C 共享库 + ctypes     不用 Python.h；C 可单独测；   调用有少量开销；
+                        编译简单；跨语言边界清楚      ABI 要自己守规矩
+  CPython C 扩展        调用最快；可直接访问 Python   需要 Python.h/构建配置；
+                                                      崩溃连 Python 一起挂
 
-  在 statusbar.py 顶部补两个 import：
-
-    from textual import events
-    from textual.message import Message
-
-  在 ProgressBar 类里补上下面这些内容
-  （progress / duration / render 等原有代码保留不动）：
-
-    class ProgressBar(Static):
-        progress = reactive(0.0)
-        duration = reactive(0.0)
-
-        class SeekRequested(Message):
-            def __init__(self, seconds: float) -> None:
-                super().__init__()
-                self.seconds = seconds
-
-        def on_click(self, event: events.Click) -> None:
-            if self.duration <= 0:
-                return
-            width = max(1, self.size.width)
-            ratio = (event.x + 0.5) / width
-            ratio = max(0.0, min(1.0, ratio))
-            seconds = ratio * self.duration
-            self.post_message(self.SeekRequested(seconds))
-            event.stop()
-
-  在 App 里补上处理函数：
-
-    def on_progress_bar_seek_requested(
-        self, message: ProgressBar.SeekRequested
-    ) -> None:
-        if self.svc is not None:
-            self.svc.seek(message.seconds)
-
-【1.3】逐段解释
-
-  1. 为什么 SeekRequested 要定义在 ProgressBar 里面？
-
-     Textual 用“控件类名 + 消息类名”决定 handler 名字。
-     嵌套在 ProgressBar 里，完整名字是 ProgressBar.SeekRequested，
-     App 的 handler 就是 on_progress_bar_seek_requested。
-     如果把它放到模块顶层，handler 名字会变，容易对不上。
-
-  2. SeekRequested 为什么继承 Message？
-
-     Message 是 Textual 的消息基类。继承它之后才能被
-     post_message 发送、被 App 的消息循环分发。
-
-  3. 为什么 __init__ 里先 super().__init__()？
-
-     Message 基类自己有一些内部字段（发送者、时间等）。
-     不调用 super().__init__()，消息对象是不完整的，
-     发出去可能直接报错。
-
-  4. seconds 字段是干什么的？
-
-     把“点击位置换算出来的目标秒数”带出控件。
-     App 不需要知道点击的 x 是多少，只需要知道要 seek 到几秒。
-
-  5. on_click 的参数为什么是 events.Click？
-
-     这是 Textual 点击事件的类型。
-     event.x / event.y 是相对当前控件的坐标，不是屏幕坐标。
-     进度条只关心 x。
-
-  6. 为什么先判断 duration？
-
-     duration 为 0 时（还没拿到 MPD 状态）比例没有意义，
-     乘出来永远是 0，seek 也没有意义。直接 return 最干净。
-
-  7. width 为什么用 max(1, ...)？
-
-     进度条可能暂时宽度为 0（还没布局完），
-     直接除以 0 会抛异常。用 1 兜底，比例最多算到 0.5。
-
-  8. (event.x + 0.5) / width 是什么？
-
-     event.x 是第几列，从 0 开始。
-     加 0.5 表示“点在格子中间”，
-     除以宽度得到 0~1 的比例。
-     点最左边接近 0，点最右边接近 1。
-
-  9. 为什么要 clamp 到 0~1？
-
-     防止边界格子算出 1.0 多一点，导致 seek 超过 duration。
-     MPD 的 seekcur 超出范围可能会拒绝或跳到下一首。
-
-  10. post_message 做了什么？
-
-      创建 SeekRequested 实例并放进当前控件的消息队列。
-      Textual 会把它冒泡到 App，找到匹配的 handler。
-
-  11. event.stop() 为什么需要？
-
-      点击事件会继续冒泡到父容器和 App。
-      如果不 stop，App 的 on_click 也会收到一次，
-      以后 App 里如果也处理进度条，就会执行两次。
-
-【1.4】消息怎么走到 App
-
-  用户点击
-    -> ProgressBar.on_click 收到 events.Click
-    -> 算出 seconds
-    -> post_message(ProgressBar.SeekRequested(seconds))
-    -> Textual 在 App 上找到 on_progress_bar_seek_requested
-    -> 读 message.seconds
-    -> svc.seek(message.seconds)
-
-  svc.seek 发 MPD 的 seekcur；
-  MPD 推 StatusEvent；
-  _pump 更新 ProgressBar.progress、elapsed，
-  并调用 LyricsPane.set_position。
-  所以歌词不需要在点击处手动改。
-
-【1.5】这段代码的验收
-
-  duration 设为 200，宽度为 100：
-    点 x=0    -> seek 约 1 秒
-    点 x=50   -> seek 约 101 秒
-    点 x=99   -> seek 约 199 秒
-  duration=0 时点任何位置 -> 不调用 seek。
-  真实播放时点中间，进度条和歌词当前行都应跳到中间附近。
+这一版选共享库 + ctypes。FFT 在 C 里跑，ctypes 调用一次的开销
+相对几千次浮点运算可以忽略；而且你能先用一个纯 C 小测试验证算法。
 
 
-二、卡 1：点击顶部三个 tab（只给步骤）
+二、音频从哪来（和 musializer 的区别）
 ----------------------------------------------------------------
-【2.1】先重构页面切换
+musializer 自己播放音乐，audio callback 直接拿到 PCM。
+我们的音乐由 MPD 播放，Python 只能拿到“当前歌的 URI 和秒数”。
 
-  现在 _switch_page(delta) 同时做了：
-    算下一个 page_id、设置 #pages.current、
-    cover 模式交换 #queue / #right、设置 cover-mode、更新 tab 高亮。
+这一版的选择：
 
-    def _switch_page(self, delta: int) -> None:
-        count = len(self.PAGES)
-        self._page_index = (self._page_index + delta) % count
-        page_id = self.PAGES[self._page_index]
-        switcher = self.query_one("#pages", ContentSwitcher)
-        switcher.current = page_id
-        body = self.query_one("#body")
-        queue = self.query_one("#queue")
-        right = self.query_one("#right")
-        if page_id == "cover-page":
-            body.move_child(right, before=queue)
-        else:
-            body.move_child(queue, before=right)
-        body.set_class(page_id == "cover-page", "cover-mode")
-        self._update_tabs()
+  - C 库独立解码当前音频文件（mp3/flac/wav）；
+  - Python 用 MPD 的 Status.position() 给 C 库对齐；
+  - C 库不输出声音，只做分析。
 
-  点击需要“直接跳到指定页”，所以把后半段拆出来，
-  新建一个函数，名字你自己定，比如 _goto_page(page_id)。
-  它负责：
-    - 确认 page_id 属于 PAGES；
-    - 更新 _page_index；
-    - 把 #pages 的 current 设为 page_id；
-    - cover-page 时把 #right 移到 #queue 前面，
-      其他页面把 #queue 移回 #right 前面；
-    - 给 #body 设置/清除 cover-mode；
-    - 调用 _update_tabs。
+为什么不直接从 MPD 拿音频：
 
-  _switch_page 只保留“算下一个 page_id”，然后交给这个新函数。
-  这样键盘左右键和鼠标点击共用一套切换逻辑。
+  - MPD 协议本身不传 PCM；
+  - 要走 MPD FIFO 输出或系统音频捕获，需要改 MPD 配置或依赖
+    PipeWire/PulseAudio，超出这一版；
+  - musializer 的思路就是“解码文件 + 采样进 FFT”，我们沿用这个。
 
-【2.2】App 里的点击处理
+代价：
 
-  App 新增 on_click，参数是 events.Click。
-  它要做的事：
-    - 取出被点中的控件；
-    - 忽略没有 id 的控件；
-    - 只接受 id 以 tab- 开头的控件；
-    - 把 tab- 前缀去掉，得到 page_id；
-    - 确认 page_id 在 PAGES 里；
-    - 调用 _goto_page；
-    - 阻止事件继续冒泡。
+  - 多解码一次同一文件，CPU 用量会上升，但 C 解码很快；
+  - MPD 播放时钟和 C 解码时钟可能漂移；
+  - 需要 Python 做 seek/漂移校正。
 
-  三个 tab 的 id 是：
-    tab-song-page
-    tab-cover-page
-    tab-visualization-page
+所以 Python 要定期做：
 
-【2.3】你要自己想清楚
+  - 换歌：重开文件；
+  - seek/进度条跳转：让 C 库跳到 MPD 的位置；
+  - 播放/暂停：暂停时不推进；
+  - 漂移超过阈值：重新 seek。
 
-  - 点到 #hint、#elapsed、#info 时，为什么不能进页面切换？
-  - 为什么 App.on_click 不处理队列行和进度条？
-    如果也处理，会和控件自己的 on_click 重复吗？
-  - 点击当前已经激活的 tab，要不要特判？
-    不特判会不会出问题？
+格式范围：
 
-【2.4】验收
-
-  用 pilot 点击三个 tab 的 id：
-    - #pages 的 current 正确；
-    - cover 页时 #body 有 cover-mode；
-    - #queue / #right 的顺序正确；
-    - tab 的 active class 正确；
-    - 左右键切页仍然正常。
+  - 你的库现在是 mp3 和 flac；
+  - 解码头用 musializer 里的 dr_mp3.h、dr_flac.h，另加 dr_wav.h 做测试；
+  - ogg/m4a 这一版不支持，遇到就显示“暂不支持”。
 
 
-三、卡 2：点击歌单进入（同消息模式，只给步骤）
+三、混合语言基础（第一次做要重点看）
 ----------------------------------------------------------------
-【3.1】要新增什么
+【3.1】C 和 Python 之间只传简单的东西
 
-  PlaylistsPane 里新增一个嵌套消息类，携带被点的下标。
-  PlaylistsPane 里新增 on_click。
-  App 里新增 on_playlists_pane_playlist_activated。
+  允许：
+    int / float / double
+    以 0 结尾的 UTF-8 char*
+    float 数组指针
+    不透明指针（Vis*）
 
-  消息类的写法和进度条的 SeekRequested 一样：
-  继承 Message、super().__init__()、把下标存成字段。
-  区别只是字段叫 index，不是 seconds。
+  不要：
+    把 Python 对象地址传给 C
+    把 Python list/dict 直接传给 C
+    让 C 保存 Python 字符串指针（返回后可能失效）
+    在 Python 里照 C 的 struct 布局自己拼内存
 
-【3.2】on_click 要做什么
+【3.2】不透明句柄
 
-  现在歌单是“一个 Static 里逐行拼字符串”，
-  点击目标只会是 #playlist-body 这个整体。
-  处理时：
-    - 确认 event.widget 就是 #playlist-body；
-    - 把 event.y 当行号；
-    - 检查行号在 0 到 len(_names)-1 之间；
-    - 把 selected 改成该行号；
-    - 发送携带行号的消息；
-    - 阻止事件冒泡。
+  C 头文件只声明：
 
-  为什么 y 可以直接当行号：
-    - 一个歌单占一行；
-    - body 只有水平 padding，没有垂直 padding；
-   - 当前四个歌单名都很短，不会换行。
+    typedef struct Vis Vis;
 
-【3.3】App 的处理函数
+  Vis 的真实字段放在 vis.c 里。
+  Python 只拿到一个 c_void_p，不关心里面有什么。
+  以后给 Vis 加字段，不会改变 Python 侧的 ABI。
 
-  收到消息后：
-    - 确认当前在 playlist 模式；
-    - 把 PlaylistsPane.selected 设为消息里的下标；
-    - 调用已有的 _enter_playlist()。
+【3.3】内存和生命周期
 
-  _enter_playlist 已经会取 current_name、load_folder、切到 main、聚焦队列，
-  所以不需要重新写一遍进入歌单的逻辑。
+  - vis_create() 分配，返回指针；
+  - 这个指针由 Python 保存；
+  - 结束时 vis_destroy() 释放一次；
+  - 不要 Python 侧 free()，不要重复 destroy；
+  - bars 数组由 Python 分配、传给 C 填；
+  - 文件路径只在调用期间有效，C 不能保留它。
 
-【3.4】边界
+【3.4】错误处理
 
-  - 点标题“选择歌单”：event.widget 不是 body，忽略；
-  - 点列表下方空白：y 越界，忽略；
-  - 点当前已选中的歌单：可以重新进入，也可以判断后忽略；
-  - 歌单名字变长发生换行：y 和行号会对不上；
-    这一版先假设名字短，以后要支持就改成“一项一个 Static”。
+  - C 函数返回 int：0 成功，负数失败；
+  - vis_last_error() 返回上次错误字符串；
+  - Python 读到失败就转成异常/状态文字，不让 UI 崩；
+  - C 里遇到 NULL、越界、未知格式都要检查，不能直接 abort。
 
-【3.5】验收
+【3.5】编译共享库
 
-  pilot 点 #playlist-body 的第 2 行：
-    - selected 变成对应下标；
-    - 模式变成 main；
-    - fake svc 收到 load_folder(对应歌单名)。
+  - 必须加 -fPIC -shared；
+  - 数学库要 -lm；
+  - 建议 -std=c11 -O2 -Wall -Wextra；
+  - 头文件路径用 -I；
+  - 产物叫 libvis.so（Linux）；
+  - 可以先用 C 写的命令行测试程序验证，再给 Python 用。
+
+【3.6】ctypes 的硬规则
+
+  - 每个函数都要设置 argtypes 和 restype；
+  - 返回指针的函数，restype 必须设成 ctypes.c_void_p。
+    不设的话默认 c_int，64 位指针会被截断，可能直接段错误；
+  - 传 float* 用 POINTER(ctypes.c_float)，或者传 c_float 数组；
+  - 传字符串用 bytes，例如 str(path).encode("utf-8")；
+  - Python 分配的 c_float 数组要一直活着，不能在调用前被回收；
+  - CDLL 调用时会释放 GIL，但 UI 线程仍会被阻塞；
+    所以每次 C 调用要短（毫秒级），不能在里面读整首歌；
+  - 不要在多个线程同时调用同一个 Vis*，这一版只用 UI 线程。
+
+【3.7】调试和性能
+
+  - C 里的崩溃（段错误）不能靠 Python traceback 查，要先写 C CLI 测试；
+  - 编译调试版加 -g，必要时用 AddressSanitizer 或 valgrind；
+  - 用 time.perf_counter() 测一次 vis_process 的耗时；
+  - 每次 Python 只传 dt，C 解码 dt 长度的音频，不要一次解整首；
+  - 数据量：每帧只有 ~104 个 float，跨语言传输不是瓶颈。
+
+【3.8】什么该放 Python
+
+  - MPD 状态、队列、URI、歌词、Textual 页面；
+  - 文件路径、错误提示、颜色、字符排版；
+  - 定时器、页面是否可见、以后换终端协议；
+  C 只做“数学 + 解码 + 状态机”。
 
 
-四、卡 3：点击歌曲行播放（同消息模式，只给步骤）
+四、唯一完整代码示例：C 句柄 + ctypes
 ----------------------------------------------------------------
-【4.1】要新增什么
+这一份是整篇任务书唯一完整的代码，因为它第一次建立 C/Python 边界。
+看懂后，后面的 C 函数只给签名和行为，你自己实现。
 
-  QueuePane 里新增嵌套消息类，携带歌曲下标。
-  QueuePane 里新增 on_click。
-  App 里新增 on_queue_pane_song_activated。
+vis.h：
 
-  消息类和进度条那个一样，只是字段叫 index。
+    #ifndef VIS_H
+    #define VIS_H
 
-【4.2】on_click 要做什么
+    typedef struct Vis Vis;
 
-  队列已经是一首歌一个 Static 行，存在 _rows 里。
-  处理时：
-    - 判断 event.widget 是否在 _rows 里；
-    - 找到它在 _rows 里的下标；
-    - 把 selected 设为该下标；
-    - 发送携带下标的���息；
-    - 阻止事件冒泡。
+    Vis *vis_create(void);
+    void vis_destroy(Vis *v);
+    int vis_band_count(const Vis *v);
 
-  selected 变了之后，watch_selected 会自动做高亮和自动滚动，
-  不需要在点击里手动调 _apply_styles 或滚动。
+    #endif
 
-【4.3】App 的处理函数
+vis.c：
 
-  收到消息后：
-    - 确认模式是 main；
-    - 确认 svc 存在；
-    - 调用 svc.play(message.index)；
-    - 可选：把焦点放回 QueuePane。
+    #include <stdlib.h>
+    #include "vis.h"
 
-  不要在这里手动改 playing、歌词或封面。
-  MPD 会推 StatusEvent，后面的流程会自己更新。
+    #define VIS_BANDS 104
 
-【4.4】边界
+    struct Vis {
+        int bands;
+    };
 
-  - 点当前正在播放的行：MPD 会从头重播；
-    不想重播可以自己加判断；
-  - 点到行文字、时长都算点中这一行；
-  - 点到队列空白：widget 不在 _rows 里，忽略；
-  - 列表滚动后：行控件对象不变，下标仍然正确。
+    Vis *vis_create(void) {
+        Vis *v = calloc(1, sizeof(*v));
+        if (!v) return NULL;
+        v->bands = VIS_BANDS;
+        return v;
+    }
 
-【4.5】验收
+    void vis_destroy(Vis *v) {
+        free(v);
+    }
 
-  进入歌单，队列里有若干首：
-    - 点第 6 行，只有第 6 行 selected；
-    - fake svc 收到 play(5)；
-    - 真实播放时歌词、封面跟着换。
+    int vis_band_count(const Vis *v) {
+        return v ? v->bands : 0;
+    }
+
+Python 调用：
+
+    import ctypes
+    from pathlib import Path
+
+    lib = ctypes.CDLL(str(Path("native/visualizer/libvis.so")))
+
+    lib.vis_create.argtypes = []
+    lib.vis_create.restype = ctypes.c_void_p
+
+    lib.vis_destroy.argtypes = [ctypes.c_void_p]
+    lib.vis_destroy.restype = None
+
+    lib.vis_band_count.argtypes = [ctypes.c_void_p]
+    lib.vis_band_count.restype = ctypes.c_int
+
+    v = lib.vis_create()
+    print(lib.vis_band_count(v))
+    lib.vis_destroy(v)
+
+逐段说明：
+
+  - typedef struct Vis Vis：头文件只暴露名字，不暴露布局；
+  - calloc：以后会放解码器、FFT 数组、平滑数组，现在先放个 bands；
+  - VIS_BANDS 只是示例占位，真正实现时按 musializer 的 1.06 循环
+    计算出实际 m；如果 m 不是 104，要以实际计算为准；
+  - vis_destroy 释放一次；以后内部有解码器/数组也要一起释放；
+  - ctypes.CDLL 加载 .so；
+  - argtypes 设参数类型，restype 设返回值类型；
+  - vis_create 返回指针，restype 必须 c_void_p；
+  - c_void_p 只是 Python 保存的一个地址，不能解引用；
+  - Python 结束时调用一次 vis_destroy。
+
+编译（在项目根目录）：
+
+    cc -std=c11 -O2 -Wall -Wextra -fPIC -shared \
+       -I native/visualizer \
+       native/visualizer/vis.c -lm \
+       -o native/visualizer/libvis.so
+
+先跑通这一段，再开始写真正的 Vis 结构。
 
 
-五、卡 4：滚轮滚动队列（只给判断和步骤）
+五、文件布局
 ----------------------------------------------------------------
-【5.1】先测，不要先写
+新建目录：
 
-  Textual 的 VerticalScroll 自带滚轮处理。
-  先在真实终端里把鼠标放在队列上滚动：
-    - 列表能滚：这一卡结束，什么都不用写；
-    - 列表不动：再自己加处理。
+  native/visualizer/
+    vis.h                 对外 C API（只有声明）
+    vis.c                 解码、FFT、分带、平滑
+    vendor/
+      dr_mp3.h            从 musializer 的 raylib thirdparty 复制
+      dr_flac.h
+      dr_wav.h
+    test_vis.c            纯 C 测试（可选但推荐）
+    libvis.so             编译产物（加入 .gitignore）
+    build.sh              编译脚本
 
-【5.2】如果要自己写
+  src/music_tui/core/visualizer.py
+    ctypes 包装、路径、错误转换
+  src/music_tui/widgets/visualizer.py
+    VisualizerPane：字符频谱
+  scripts/test_visualizer.py
+    Python 侧测试
+  src/music_tui/app.py
+    页面接线、MPD 同步
 
-  QueuePane 里加两个处理函数：
-    一个处理向下滚，一个处理向上滚。
-  它们要做的事：
-    - 找到 #queue-scroll 这个 VerticalScroll；
-    - 调用它的向下/向上滚动能力；
-    - 阻止事件继续冒泡。
-
-  需要查的关键词：
-    - Textual 的滚轮事件类名（MouseScrollDown / MouseScrollUp）；
-    - ScrollView 的 scroll_down / scroll_up 方法。
-
-【5.3】边界
-
-  - 滚轮只改视觉滚动，不改 selected；
-  - 选中行滚出视口后按上下键，watch_selected 会把它拉回来；
-  - 鼠标在 tab、状态栏、歌词上滚动，不应该滚队列；
-  - 歌单页只有几项，不需要滚轮；以后多了再处理。
-
-【5.4】验收
-
-  真实终端：
-    - 鼠标在队列上滚动，列表能上下动；
-    - selected 不变；
-    - 滚动后点击某一行，播放的仍是该行对应的歌。
+复制 dr_*.h 时保留文件头的许可证；不要复制 raylib/OpenGL。
+不要修改 /home/lwq/musializer 的内容，只用它做参考。
 
 
-六、import 和符号放在哪
+六、C 库 API 设计
 ----------------------------------------------------------------
-【6.1】import
+头文件里声明下面这些函数（不在这里给实现，按后面的职责自己写）：
 
-  statusbar.py / queue.py / playlists.py 各加：
+  typedef struct Vis Vis;
 
-    from textual import events
-    from textual.message import Message
+  Vis *vis_create(void);
+  void vis_destroy(Vis *v);
 
-  app.py 加：
+  int vis_band_count(const Vis *v);
 
-    from textual import events
+  int vis_open(Vis *v, const char *path);
+  void vis_close(Vis *v);
 
-  app.py 不需要 import Message，因为 App 里不定义消息类。
-  三个消息类通过已经 import 的控件类访问：
-    ProgressBar.SeekRequested
-    QueuePane.SongActivated
-    PlaylistsPane.PlaylistActivated
+  int vis_seek(Vis *v, double seconds);
+  int vis_process(Vis *v, double dt, float *out);
 
-【6.2】新增符号表
+  double vis_position(const Vis *v);
+  double vis_duration(const Vis *v);
 
-  文件              新增符号
-  statusbar.py      ProgressBar.SeekRequested 消息类
-                    ProgressBar.on_click
-  queue.py          QueuePane.SongActivated 消息类
-                    QueuePane.on_click
-  playlists.py      PlaylistsPane.PlaylistActivated 消息类
-                    PlaylistsPane.on_click
-  app.py            _goto_page
-                    on_click（只处理 tab）
-                    on_progress_bar_seek_requested
-                    on_queue_pane_song_activated
-                    on_playlists_pane_playlist_activated
+  const char *vis_last_error(const Vis *v);
+  const char *vis_version(void);
 
-【6.3】handler 命名
+【6.1】每个函数的职责
 
-  嵌套消息的 handler 名字由“控件类名 + 消息类名”拼成：
-    ProgressBar.SeekRequested
-      -> on_progress_bar_seek_requested
-    QueuePane.SongActivated
-      -> on_queue_pane_song_activated
-    PlaylistsPane.PlaylistActivated
-      -> on_playlists_pane_playlist_activated
+  vis_create
+    分配 Vis，初始化 FFT/平滑相关缓冲，计算频谱带数 m。
+    返回 NULL 表示失败。
 
-  名字拼错不会报错，只会不触发，所以写完先核对。
+  vis_destroy
+    关闭解码器（如果开着），释放所有 C 内存，释放 Vis。
+    可以接受 NULL。
+
+  vis_band_count
+    返回固定的 m（按 musializer 的 1.06 循环算出来的数量）。
+    Python 根据它分配 out 数组。
+
+  vis_open
+    根据 path 的扩展名选择 mp3/flac/wav 解码器；
+    记录采样率、声道数、总帧数；
+    清零 FFT 输入、窗口、平滑、拖影；重置错误。
+    成功返回 0，失败返回负数。
+
+  vis_close
+    关闭当前解码器，清零状态；不释放 Vis 本身。
+
+  vis_seek
+    把解码器定位到第 seconds 秒；
+    清零 FFT/smooth/smear（对应 musializer 的 fft_clean）；
+    重置当前位置。成功返回 0。
+
+  vis_process
+    dt 是要分析的音频时长（秒）；
+    从当前解码位置读足够采样，推进 FFT 窗口；
+    做 Hann、FFT、对数幅度、对数分带、归一化、平滑；
+    把 m 个 0~1 的 float 写入 out；
+    成功返回 0；未打开/解码失败返回负数。
+    out 由调用者分配，长度至少 vis_band_count()。
+
+  vis_position / vis_duration
+    返回 C 解码器的当前秒数和总时长；
+    不是 MPD 位置，用于漂移比较。
+
+  vis_last_error
+    返回最近一次错误字符串，指针在下次调用前有效。
+
+  vis_version
+    返回版本字符串，方便确认加载的是哪份 .so。
+
+【6.2】Vis 内部要放什么（只列字段，不写布局）
+
+  - 解码器联合体/指针：mp3、flac、wav 三选一；
+  - sample_rate、channels、total_frames、current_frame；
+  - FFT_SIZE 相关的数组：
+      in_raw、in_win、out_raw（复数）、out_log、out_smooth、out_smear
+  - 当前频带数 m；
+  - 是否已打开；
+  - 错误信息缓冲区。
+
+【6.3】解码器
+
+  从 musializer 的 thirdparty 目录复制 dr_mp3.h、dr_flac.h、dr_wav.h。
+  每个解码器都查一下头文件里的：
+
+    - 打开文件
+    - 读取 float PCM 帧
+    - seek 到帧
+    - 获取总帧数/时长
+    - 关闭
+
+  需要自己处理的公共逻辑：
+
+    - 根据扩展名选解码器，不认识的返回错误；
+    - 多声道取左声道或平均成单声道（musializer 用左声道，
+      你可以保持一致并写进注释）；
+    - 采样率、总帧数记录下来，后续 seconds <-> frame 换算；
+    - 读到结尾返回 0 帧，FFT 窗口补零，bars 自然降到 0；
+    - seek 之后清 FFT 状态，不要拿旧歌的频谱。
+
+【6.4】FFT / 分带：照 musializer 的算法
+
+  按这里做，不要自己发明频谱算法：
+
+  1. 输入窗口长度 8192；
+  2. 每个新采样推进窗口（musializer 用 memmove 左移；
+     你可以用环形下标优化，只要窗口内容等价）；
+  3. 乘 Hann 窗；
+  4. 基 2 复数 FFT（musializer 的 fft 实现可直接参考）；
+  5. 幅度取 log(实部² + 虚部²)；
+  6. 从 bin 1 开始，以 1.06 倍递增取对数频带，
+     每个频带取范围内最大幅度，直到 N/2；
+  7. 所有频带除以本轮最大幅度（max_amp 初始 1.0，避免除 0）；
+  8. 平滑：
+       smooth += (band - smooth) * 8 * dt
+       smear  += (smooth - smear) * 3 * dt
+  9. 把 smooth（或按终端需要混合 smear）写入 out。
+
+  注意 dt：
+
+  - musializer 在 60fps 下 dt≈0.0167；
+  - 我们的 Textual 定时器可能是 10~20fps；
+  - 8*dt 和 3*dt 要 clamp 到 1.0 以内，避免 dt 大时过冲；
+  - 更大的 dt 可以把平滑拆成多个小步，保持时间常数。
+
+  注意归一化：
+
+  - 每帧重新算 max_amp，不要用上一帧的；
+  - 静音时 max_amp=1，频带为 0，不要除零；
+  - bars 最终 clamp 到 0..1 再交给 Python。
+
+  注意 seek/换歌：
+
+  - 对应 musializer 的 fft_clean：输入、窗口、log、smooth、smear 全清；
+  - 否则切歌瞬间会看到上一首的频谱残留。
+
+【6.5】错误处理
+
+  - 所有公共函数先检查 v 是否为 NULL；
+  - vis_open 检查 path、扩展名、解码器返回值；
+  - 解码失败/seek 失败/未打开时返回负数，并写 last_error；
+  - vis_process 遇到解码结束不算错误，填 0；
+  - C 里不要 printf 刷屏，错误给 Python 显示。
 
 
-七、测试与验收
+七、Python 粘合层
 ----------------------------------------------------------------
-【7.1】测试顺序
+新建 src/music_tui/core/visualizer.py。
 
-  1. 进度条：先把你照抄的那份跑通；
-  2. tab：点三个 id，检查页面、布局、active class；
-  3. 歌单：点 body 的第 N 行，检查 selected、模式、load_folder；
-  4. 队列：点第 N 行，检查 selected、play(N)；
-  5. 边界：点标题、点空白、duration=0、空队列；
-  6. 回归：上下、Enter、Esc、n、+/-、左右切页仍然正常。
+【7.1】Visualizer 类
 
-【7.2】验收清单
+  它在 Python 侧管理：
 
-  [ ] 点三个 tab 能切页，布局和 active class 正确
-  [ ] 点歌单任意一项能进入对应歌单
-  [ ] 点队列任意一行能播放对应歌曲
-  [ ] 点进度条左/中/右能 seek 到对应时间
-  [ ] seek 后歌词当前行跟着跳
-  [ ] 滚轮能滚动队列，selected 不被改变
-  [ ] 点空白、标题不会误触
-  [ ] 控件和 App 不会对同一次点击各处理一遍
-  [ ] 键盘操作全部不受影响
+    - 加载 .so 的路径；
+    - ctypes 函数类型；
+    - Vis* 句柄；
+    - out 的 c_float 数组（长度 = band_count）；
+    - 打开、关闭、seek、process。
+
+  需要的方法（名字你可以调整，但职责固定）：
+
+    open(uri: str) / open_path(path: Path)
+    close()
+    seek(seconds: float)
+    process(dt: float) -> list[float]
+    position() -> float
+    duration() -> float
+    band_count() -> int
+    error() -> str
+
+  设计要点：
+
+    - 路径 = MUSIC_DIR / uri，扩展名 mp3/flac/wav 才尝试；
+    - 文件不存在、格式不支持时抛一个明确的异常或返回状态；
+    - 每次 process 复用同一个 c_float 数组，不重复分配；
+    - process 返回 list 或 tuple，Widget 不管 ctypes；
+    - 只有 App 的 UI 线程调用，不自己开线程；
+    - 库没编译/找不到时，构造阶段就报错，App 捕获后显示状态；
+    - 不在 Python 里做任何 FFT/平滑。
+
+【7.2】ctypes 设置
+
+  - CDLL 加载绝对路径；
+  - 每个函数设 argtypes/restype；
+  - Vis* 用 c_void_p；
+  - path 转 bytes；
+  - out 用 (c_float * band_count)() 创建；
+  - 调用失败读 vis_last_error，再决定抛异常还是返回错误。
+
+【7.3】测试
+
+  - 用 1 秒 440Hz 的 WAV（Python 的 wave 模块可以生成）
+    验证 bars 非全 0、能找到对应频带；
+  - 用静音 WAV 验证 bars 接近 0；
+  - 反复 open/close/seek 不崩；
+  - 传不支持的扩展名返回错误；
+  - 逐步喂 dt=0.1，检查位置/时长。
+
+
+八、终端控件 VisualizerPane
+----------------------------------------------------------------
+新建 src/music_tui/widgets/visualizer.py，替换 app.py 里现在的
+visualization-page 占位 Static。
+
+【8.1】控件职责
+
+  - 只负责：缓存 bars、把 bars 画成字符、显示状态文字；
+  - 不碰 MPD、不碰 ctypes、不碰定时器；
+  - 暴露 set_bars(bars) 和 set_status(text)；
+  - 页面重绘/窗口 resize 时重新排版。
+
+【8.2】字符频谱的渲染思路
+
+  数据：m 个 0~1 的 bar；终端：cols 列、rows 行。
+
+  1. 列数映射：
+     - 若 m > cols：把多个频带聚合（取平均或最大值）成 cols 个；
+     - 若 m < cols：重复/插值到 cols 个；
+     - 建议第一版用最大值聚合，保留峰值。
+
+  2. 高度映射：
+     - 每个 bar 的高度 = value * 总高度；
+     - 用 8 级块字符 ▁▂▃▄▅▆▇█ 表示一格内的高度：
+       底部满格用 █，顶部不足一格用对应块字符，上方空格；
+     - 也可以用每一行一个完整块 █ 的简单版本；
+       先简单、能跑，再考虑 8 级精度。
+
+  3. 颜色：
+     - 参照 musializer 的 hue = i/m；
+     - 用 Rich Text 拼彩色行；文本颜色按列渐变；
+     - 终端不一定支持真彩色，降级到 256 色/单色。
+
+  4. 状态：
+     - 无歌曲 / 暂停 / 格式不支持 / 库未编译；
+     - 不要因为 C 报错让 Textual 页面崩；
+     - 状态文字可以放在底部或中心。
+
+  5. resize：
+     - on_resize 重新调用渲染函数；
+     - 不要缓存屏幕尺寸，只用当前 size。
+
+【8.3】不要做的事
+
+  - 不在 Widget 里调用 C；
+  - 不在 Widget 里读 MPD；
+  - 不做每帧 sleep；
+  - 不在每行里再打开/关闭解码器。
+
+
+九、app.py 接线与 MPD 同步
+----------------------------------------------------------------
+【9.1】替换占位
+
+  ContentSwitcher 里的：
+    Static("[dim]visualization page[/]", id="visualization-page")
+  换成：
+    VisualizerPane("visualization", id="visualization-page")
+
+【9.2】App 新增状态
+
+  self._visualizer = ...            # C 包装对象，可延迟创建
+  self._vis_uri: str | None = None
+  self._vis_last_tick: float | None = None
+  self._vis_error: str | None = None
+
+  如果库不存在，创建时捕获错误，把状态置为“未编译”，
+  打开 visualization 页时显示提示，不崩。
+
+【9.3】什么时候处理
+
+  只在满足下面条件时调用 C：
+    - 当前模式是 main；
+    - 当前页面是 visualization-page；
+    - 有当前歌曲 URI；
+    - 状态不是 stop。
+
+  页面隐藏时：
+    - 不解码、不 FFT；
+    - 把 _vis_last_tick 置空；
+    - 下次显示时重新按 MPD 位置 open/seek。
+
+  这样队列、歌词页不会白耗 CPU。
+
+【9.4】每个 tick 的流程
+
+  1. 取当前 status（_last）和当前 URI（QueuePane.uri_at）；
+  2. 如果 URI 变了：
+       - close 旧文件；
+       - open 新文件；
+       - seek 到 status.position()；
+       - set_status("" 或加载状态)；
+  3. 如果 state == "play"：
+       - 用 time.monotonic() 算 dt；
+       - 若 dt <= 0 或太大，做 clamp 或跳过；
+       - 比较 C 的 position 和 MPD position，漂移超过阈值就 seek；
+       - bars = process(dt)；
+       - pane.set_bars(bars)；
+       - 更新 last_tick；
+  4. 如果 state == "pause"：
+       - 不推进；
+       - 可以让 bars 保持或慢慢衰减，自己定；
+       - 恢复播放后先比较位置漂移；
+  5. 如果 state == "stop" / 没有 URI：
+       - 清零或 set_status；
+       - 下次播放重新同步。
+
+【9.5】定时器
+
+  - app 已有 set_interval(0.1, _pump)；
+  - 可以先把可视化放在 _pump 里（10fps），够用；
+  - 想更流畅再单独加 0.05 的定时器，但不要重复解码；
+  - 每帧 C 调用要在毫秒级，先测再优化。
+
+【9.6】seek 的来源
+
+  - 键盘/鼠标点进度条 -> svc.seek -> MPD StatusEvent 更新位置；
+  - App 不需要在点击处直接调 C；
+  - 下一个 tick 发现 C 位置和 MPD 位置差太多就 vis_seek；
+  - 如果发现同步有 100~300ms 偏差，可调阈值，不要每帧都 seek。
+
+
+十、测试、性能与验收
+----------------------------------------------------------------
+【10.1】C 侧测试
+
+  - 生成测试音频：
+      Python wave 模块生成 2 秒 44100Hz 单声道 WAV：
+      前 1 秒静音，后 1 秒 440Hz 正弦；
+  - C CLI 或 Python ctypes 对每 0.1 秒调用 process；
+  - 断言：
+      静音段 bars 接近 0；
+      正弦段有频带明显大于 0；
+      找到的峰值在 440Hz 对应频带附近（允许近似）；
+      结果都在 0~1；
+  - 测 seek/EOF/close 多次，不崩、不泄漏。
+
+【10.2】Python 包装测试
+
+  - band_count 与数组长度一致；
+  - process 返回值的长度正确；
+  - 不支持格式/不存在的文件返回错误；
+  - 100 次 process 的耗时记录；
+  - 关闭后不再调用。
+
+【10.3】控件测试
+
+  - 用假 bars 直接喂 VisualizerPane；
+  - 高/低/全 0/全 1/resize；
+  - 不应崩、不应越界；
+  - 状态文字显示正常。
+
+【10.4】整机
+
+  - 用 fake svc + 一个真实音频文件测试；
+  - 页面显示时 bars 随 dt 变化；
+  - 暂停时 bars 不再更新；
+  - 切歌后 bars 重置；
+  - 进度条/键盘 seek 后逐渐对齐；
+  - 切到歌词/封面页时不再调用 C；
+  - 歌词/封面/队列不回归。
+
+【10.5】性能目标
+
+  - 单次 process（dt≈0.1s）尽量 < 5ms；
+  - 用 time.perf_counter 记录，不要凭感觉；
+  - 如果超过 10ms，检查：
+      - 是否每帧都在解码整首歌；
+      - FFT 是否重复做了多次；
+      - 平滑系数/dt 是否合理；
+      - 是否在隐藏页面也处理；
+      - 是否需要把 C 调用移到工作线程（这是以后优化，本版先单线程）。
+
+【10.6】验收清单
+
+  [ ] C 库能单独编译，C CLI 能跑
+  [ ] Python 能 CDLL 加载并拿到 bars
+  [ ] 静音/正弦测试通过
+  [ ] 终端能看到随音乐变化的柱子
+  [ ] 暂停不动、seek 后对齐、切歌重置
+  [ ] 页面隐藏时不做计算
+  [ ] 不支持格式显示提示，不崩
+  [ ] 歌词/封面/队列/键盘/鼠标不回归
   [ ] ruff / mypy 无新增错误
 
 
-八、卡住时先问自己
+十一、常见坑（C + Python 混合）
 ----------------------------------------------------------------
-1. 点击没反应
-   - 点击实际落在哪个控件上？
-   - on_click 写在了那个控件的类里，还是父类里？
-   - 事件有没有被别处 stop 掉？
-   - handler 名字和消息类名对得上吗？
+1. OSError: libvis.so: cannot open shared object file
+   - 路径不对；
+   - 没编译；
+   - 文件名不是 libvis.so。
 
-2. 点一次执行两次
-   - 控件和 App 是不是都处理了？
-   - 哪一层应该负责？
-   - 控件处理完要不要 stop？
+2. undefined symbol: vis_create
+   - 编译时漏了 vis.c；
+   - 头文件声明和实现不一致；
+   - 用了 C++ 编译但没有 extern "C"（本项目用 C，不需要）。
 
-3. 点歌单进错
-   - event.y 和行号是不是同一个坐标系？
-   - body 有没有垂直 padding 或滚动？
-   - 发消息前有没有更新 selected？
+3. 段错误 / 程序直接退出
+   - restype 没设 c_void_p，指针被截断；
+   - argtypes 没设，参数类型传错；
+   - 传给 C 的 c_float 数组被回收；
+   - C 里数组越界；
+   - 先写 C CLI 复现，再用 -g / ASan / valgrind。
 
-4. 点歌曲没播放
-   - event.widget 真的在 _rows 里吗？
-   - 下标算对了吗？
-   - App 的 _mode 是不是 main？
-   - svc.play 有没有被调用？
+4. bars 全是 0
+   - 解码器没打开成功；
+   - 采样没推进 FFT 窗口；
+   - 归一化/分带写错；
+   - dt 为 0；
+   - 页面隐藏导致没调用。
 
-5. 点进度条位置不对
-   - event.x 是相对 ProgressBar 还是屏幕？
-   - 除的是完整宽度还是减 1 的宽度？
-   - duration 是不是 0？
-   - 比例有没有 clamp 到 0~1？
+5. 画面卡顿
+   - 每帧解太多；
+   - 隐藏页面仍然调用；
+   - Textual 刷新太频繁；
+   - C 调用阻塞 UI 线程；
+   - 先测 C 时间，再决定是否开线程。
 
-6. 滚轮不动
-   - 先确认 Textual 自带行为是不是已经生效；
-   - 自己写时事件类名、ScrollView 方法名有没有查对；
-   - 是否滚在了 #queue-scroll 上。
+6. 位置越播越偏
+   - C 解码时钟和 MPD 不同步；
+   - 漂移超过阈值要 seek；
+   - 暂停恢复后没重新对齐。
+
+7. 切歌瞬间有旧频谱
+   - 没有清 FFT/smooth/smear；
+   - 没有重置解码器；
+   - 参照 musializer 的 fft_clean。
+
+8. C 头文件/库函数名
+   - dr_mp3/dr_flac/dr_wav 的 API 以头文件为准；
+   - 不要凭记忆写函数名，先用 grep 查头文件。
 
 
-九、可选扩展（以后再做）
+十二、节奏建议
 ----------------------------------------------------------------
-  - 拖拽进度条连续 seek
-  - 点击歌词行跳转
-  - 双击队列行
-  - 右键菜单
-  - 滚轮调音量
-  - 点击封面切下一首
+第 1 次：读 musializer 的 FFT 部分，复制 dr_*.h，
+        跑通“C 句柄 + ctypes”最小示例。
+第 2 次：写 C 解码器 + FFT 分带，先用 C CLI/测试音频验证。
+第 3 次：写 Python Visualizer 包装，验证 bars。
+第 4 次：写 VisualizerPane，用假 bars 画出来。
+第 5 次：接 app 的 MPD 同步，测暂停/seek/切歌/隐藏页面。
+第 6 次：性能测试 + 验收。
 
-
-十、节奏建议
-----------------------------------------------------------------
-第 1 次：把“进度条”这一份完整例子看懂、跑通。
-第 2 次：照同一模式写队列点击；再写歌单点击。
-第 3 次：tab 点击 + _goto_page 重构。
-第 4 次：滚轮 + 边界测试 + 键盘回归。
-
-后面三个不要再看代码，先按步骤自己写。
-写完如果卡住，把“你写到了哪一步、现象是什么”发出来，
-再针对那一个点排查。
+每一步都要有可验证的小结果；不要一次性把 C 库和 UI 全写完再调。
+遇到 C 崩溃先隔离到 C CLI，不要直接在 Textual 里猜。
