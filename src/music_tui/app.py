@@ -409,14 +409,16 @@ class MusicTui(App):
         self._goto_page(page_id)
         event.stop()
 
-    def on_queue_pane_song_activated(self,message) -> None:
-        pass
+    def on_queue_pane_song_activated(self,message:QueuePane.SongActivated) -> None:
+        if self.svc != None and self._mode == "main":  
+            self.svc.play(message.index)
+        else: return 
 
     def on_playlists_pane_playlist_activated(self, _message:PlaylistsPane.PlaylistActivated) -> None:
-        if self.svc is not None and self._mode == "playlist":
+        if self.svc != None and self._mode == "playlist":
             self._enter_playlist()
 
     # 处理seek_requested消息，自动跳转对应播放位置
     def on_progress_bar_seek_requested(self, message: ProgressBar.SeekRequested) -> None:
-        if self.svc is not None:
+        if self.svc != None:
             self.svc.seek(message.seconds)

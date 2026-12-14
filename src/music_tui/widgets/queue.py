@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.message import Message
 from textual.reactive import reactive
 from textual.widgets import Static
 
@@ -14,7 +16,20 @@ from music_tui.widgets.statusbar import fmt_time
 class QueuePane(Pane):
     selected = reactive(0)               # 假焦点行
 
-    
+    # 添加鼠标事件
+    class SongActivated(Message):
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.index = index
+
+    def on_click(self, event: events.Click) -> None:
+        widget = event.widget
+        if widget is None or widget not in self._rows: return 
+
+        idx = self._rows.index(widget)
+        self.selected = idx
+        self.post_message(self.SongActivated(idx))
+        event.stop()
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
